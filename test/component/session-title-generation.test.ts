@@ -10,7 +10,6 @@ type Harness = {
   session: PiAcpSession
   requests: SessionTitleRequest[]
   assignedNames: string[]
-  messages: unknown[]
   generatorCalls: () => number
 }
 
@@ -25,13 +24,11 @@ function createHarness(
   const proc = new FakePiRpcProcess() as any
   const assignedNames: string[] = []
   const requests: SessionTitleRequest[] = []
-  const messages: unknown[] = []
 
   proc.getState = async () => ({})
   proc.setSessionName = async (name: string) => {
     assignedNames.push(name)
   }
-  proc.getMessages = async () => ({ messages })
 
   const session: PiAcpSession = new PiAcpSession({
     sessionId: 's1',
@@ -49,7 +46,7 @@ function createHarness(
     }
   })
 
-  return { conn, proc, session, requests, assignedNames, messages, generatorCalls: () => requests.length }
+  return { conn, proc, session, requests, assignedNames, generatorCalls: () => requests.length }
 }
 
 async function flush(): Promise<void> {
@@ -61,13 +58,11 @@ async function runTurn(harness: Harness, message: string, assistantText = 'Done.
   const prompt = harness.session.prompt(message, [], message)
   await new Promise(resolve => setImmediate(resolve))
 
-  harness.messages.push({ role: 'user', content: message })
   harness.proc.emit({ type: 'agent_start' })
   harness.proc.emit({
     type: 'message_update',
     assistantMessageEvent: { type: 'text_delta', delta: assistantText }
   })
-  harness.messages.push({ role: 'assistant', content: [{ type: 'text', text: assistantText }] })
   harness.proc.emit({ type: 'agent_end' })
   harness.proc.emit({ type: 'agent_settled' })
 
@@ -88,7 +83,8 @@ test('PiAcpSession: generates a thread title when the first turn ends', async ()
   const request = harness.requests[0]!
   assert.equal(request.cwd, process.cwd())
   assert.equal(request.piCommand, 'pi-test')
-  assert.equal(request.digest, 'user: the jwt check is broken, please fix it\nassistant: Done.')
+  assert.equal(request.userPrompt, 'the jwt check is broken, please fix it')
+  assert.equal(request.assistantText, 'Done.')
   assert.ok(request.signal)
 
   // The first-prompt placeholder is replaced by the generated title.
@@ -96,7 +92,7 @@ test('PiAcpSession: generates a thread title when the first turn ends', async ()
   assert.deepEqual(titles(harness.conn), ['the jwt check is broken, please fix it', 'Fix JWT verification'])
 })
 
-test('PiAcpSession: retries with the accumulated conversation context', async () => {
+test('PiAcpSession: makes only one title attempt, even after a failure', async () => {
   const harness = createHarness({
     generate: async () => {
       throw new Error('pi title request failed')
@@ -107,23 +103,42 @@ test('PiAcpSession: retries with the accumulated conversation context', async ()
   await runTurn(harness, 'second task', 'second answer')
   await runTurn(harness, 'third task', 'third answer')
 
-  assert.equal(harness.generatorCalls(), 3)
-  const last = harness.requests.at(-1)!
-  assert.match(last.digest, /^user: first task\nassistant: first answer/u)
-  assert.match(last.digest, /user: second task\nassistant: second answer/u)
-  assert.match(last.digest, /user: third task\nassistant: third answer$/u)
+  assert.equal(harness.generatorCalls(), 1)
+  assert.deepEqual(harness.assignedNames, ['first task'])
+  assert.deepEqual(titles(harness.conn), ['first task'])
 })
 
-test('PiAcpSession: falls back to the in-memory turn when get_messages fails', async () => {
-  const harness = createHarness({ generate: async () => 'Fallback title' })
-  harness.proc.getMessages = async () => {
-    throw new Error('get_messages failed')
+test('PiAcpSession: a cancelled first turn still gets a prompt-only title', async () => {
+  const harness = createHarness({ generate: async () => 'Prompt Only Title' })
+
+  const prompt = harness.session.prompt('first message', [], 'first message')
+  await new Promise(resolve => setImmediate(resolve))
+  await harness.session.cancel()
+  harness.proc.emit({ type: 'agent_settled' })
+
+  assert.equal(await prompt, 'cancelled')
+  await flush()
+
+  assert.equal(harness.generatorCalls(), 1)
+  const request = harness.requests[0]!
+  assert.equal(request.userPrompt, 'first message')
+  assert.equal(request.assistantText, '')
+  assert.equal(titles(harness.conn).at(-1), 'Prompt Only Title')
+})
+
+test('PiAcpSession: a failed first prompt still gets a prompt-only title', async () => {
+  const harness = createHarness({ generate: async () => 'Prompt Only Title' })
+  harness.proc.prompt = async () => {
+    throw new Error('prompt failed')
   }
 
-  await runTurn(harness, 'fix the parser', 'Patched the parser.')
+  assert.equal(await harness.session.prompt('first message', [], 'first message'), 'error')
+  await flush()
 
+  assert.equal(harness.generatorCalls(), 1)
   const request = harness.requests[0]!
-  assert.equal(request.digest, 'user: fix the parser\nassistant: Patched the parser.')
+  assert.equal(request.userPrompt, 'first message')
+  assert.equal(request.assistantText, '')
 })
 
 test('PiAcpSession: generates the title after the stop reason is delivered', async () => {
@@ -206,21 +221,7 @@ test('PiAcpSession: treats a rename from pi as final', async () => {
   assert.equal(titles(harness.conn).at(-1), 'Renamed by extension')
 })
 
-test('PiAcpSession: skips title generation for cancelled turns', async () => {
-  const harness = createHarness({ generate: async () => 'Generated title' })
-
-  const prompt = harness.session.prompt('first message', [], 'first message')
-  await new Promise(resolve => setImmediate(resolve))
-  await harness.session.cancel()
-  harness.proc.emit({ type: 'agent_settled' })
-
-  assert.equal(await prompt, 'cancelled')
-  await flush()
-
-  assert.equal(harness.generatorCalls(), 0)
-})
-
-test('PiAcpSession: keeps the placeholder when generation fails and retries a bounded number of times', async () => {
+test('PiAcpSession: keeps the placeholder after one failed attempt', async () => {
   const harness = createHarness({
     generate: async () => {
       throw new Error('pi title request failed')
@@ -229,19 +230,19 @@ test('PiAcpSession: keeps the placeholder when generation fails and retries a bo
 
   for (let i = 0; i < 5; i += 1) await runTurn(harness, `turn ${i + 1}`)
 
-  assert.equal(harness.generatorCalls(), 3)
+  assert.equal(harness.generatorCalls(), 1)
   assert.deepEqual(harness.assignedNames, ['turn 1'])
   assert.deepEqual(titles(harness.conn), ['turn 1'])
 })
 
-test('PiAcpSession: ignores an empty generated title', async () => {
+test('PiAcpSession: ignores an empty generated title without retrying', async () => {
   const harness = createHarness({ generate: async () => '   ' })
 
   await runTurn(harness, 'first message')
   assert.deepEqual(harness.assignedNames, ['first message'])
 
   await runTurn(harness, 'second message')
-  assert.equal(harness.generatorCalls(), 2, 'a blank answer does not count as a title')
+  assert.equal(harness.generatorCalls(), 1, 'the single attempt is spent')
   assert.deepEqual(harness.assignedNames, ['first message'])
 })
 

@@ -22,7 +22,6 @@ import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
-  buildConversationDigest,
   generateSessionTitle,
   isTitleGenerationEnabled,
   sanitizeGeneratedTitle,
@@ -76,9 +75,7 @@ const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
 const EXTENSION_UI_RAW_INPUT_KEYS = ['title', 'message', 'options', 'placeholder', 'prefill'] as const
 const CHOICE_OPTION_PREFIX = 'choice-'
 
-/** Generated titles are opportunistic: a session that keeps failing is left with its placeholder. */
-const MAX_TITLE_GENERATION_ATTEMPTS = 3
-/** Conversation text handed to the title request. */
+/** Conversation text the ACP session captures before it builds the title request. */
 const TITLE_SOURCE_MAX_CHARS = 4_000
 
 /**
@@ -324,9 +321,9 @@ export class PiAcpSession {
   private titleUpdateQueue: Promise<void> = Promise.resolve()
 
   // Titles: a first-prompt placeholder keeps the thread named while it runs, then
-  // the finished turn is summarized into a generated title (see `maybeGenerateTitle`).
+  // one turn-end request turns the first prompt and answer into a title.
   private titleSource: TitleSource = 'none'
-  private titleGenerationAttempts = 0
+  private titleGenerationAttempted = false
   private titleGenerationInFlight = false
   private readonly assignedTitles = new Set<string>()
   private readonly titleAbort = new AbortController()
@@ -596,29 +593,27 @@ export class PiAcpSession {
   }
 
   /**
-   * Summarize the session when a turn ends and push the result as
-   * `session_info_update`. Timing mirrors Claude Code's ACP adapter (title at
-   * turn end) instead of the first-prompt placeholder every ACP client starts
-   * with. The request reads the session's conversation, not just the first
-   * prompt, so a retry after a later turn sees more context.
+   * Title the session once, after its first turn settles and after the stop
+   * reason is delivered. The input is the first prompt plus that turn's answer;
+   * a cancelled or failed turn passes an empty answer so the prompt still names
+   * the session. A failed request keeps the placeholder and is not retried.
    */
   private maybeGenerateTitle(reason: StopReason): void {
     if (!this.titleGenerator || this.disposed) return
-    if (reason !== 'end_turn') return
     if (this.titleSource === 'fixed' || this.titleSource === 'generated') return
-    if (this.titleGenerationInFlight) return
-    if (this.titleGenerationAttempts >= MAX_TITLE_GENERATION_ATTEMPTS) return
+    if (this.titleGenerationInFlight || this.titleGenerationAttempted) return
     if (!this.firstPromptText) return
 
-    this.titleGenerationAttempts += 1
+    this.titleGenerationAttempted = true
     this.titleGenerationInFlight = true
 
-    void this.runTitleGeneration().finally(() => {
+    const assistantText = reason === 'end_turn' ? this.turnAssistantText : ''
+    void this.runTitleGeneration(this.firstPromptText, assistantText).finally(() => {
       this.titleGenerationInFlight = false
     })
   }
 
-  private async runTitleGeneration(): Promise<void> {
+  private async runTitleGeneration(userPrompt: string, assistantText: string): Promise<void> {
     const generator = this.titleGenerator
     if (!generator) return
 
@@ -626,15 +621,13 @@ export class PiAcpSession {
       const model = await this.readSessionModel()
       if (this.isTitleStale()) return
 
-      const digest = await this.readConversationDigest()
-      if (!digest || this.isTitleStale()) return
-
       const title = await generator({
         cwd: this.cwd,
         piCommand: this.piCommand,
         provider: model.provider,
         modelId: model.id,
-        digest,
+        userPrompt,
+        assistantText,
         signal: this.titleAbort.signal
       })
 
@@ -657,29 +650,6 @@ export class PiAcpSession {
 
   private isTitleStale(): boolean {
     return this.disposed || this.titleSource === 'fixed' || this.titleSource === 'generated'
-  }
-
-  /** pi's own message list; the tool-result and custom messages are filtered by the digest. */
-  private async readConversationDigest(): Promise<string | null> {
-    try {
-      const data = (await this.proc.getMessages()) as { messages?: unknown } | null
-      const messages = Array.isArray(data?.messages) ? data.messages : []
-      const digest = buildConversationDigest(messages)
-      if (digest) return digest
-    } catch {
-      // Older pi builds or a transient RPC failure: fall back to what the ACP
-      // session already captured from this turn.
-    }
-
-    return this.fallbackConversationDigest()
-  }
-
-  private fallbackConversationDigest(): string | null {
-    if (!this.firstPromptText) return null
-    return buildConversationDigest([
-      { role: 'user', content: this.firstPromptText },
-      { role: 'assistant', content: this.turnAssistantText }
-    ])
   }
 
   private async readSessionModel(): Promise<{ provider?: string; id?: string }> {
@@ -846,10 +816,10 @@ export class PiAcpSession {
       void this.flushEmits().finally(() => {
         // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
         const authErr = maybeAuthRequiredError(err)
+        const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
         if (authErr) {
           this.pendingTurn?.reject(authErr)
         } else {
-          const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
           this.pendingTurn?.resolve(reason)
         }
 
@@ -862,6 +832,10 @@ export class PiAcpSession {
           sessionUpdate: 'session_info_update',
           _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
         })
+
+        // The first turn produced no answer; still name the session from its
+        // prompt once, as the one-shot title policy promises.
+        if (!authErr) this.maybeGenerateTitle(reason)
       })
       void err
     })

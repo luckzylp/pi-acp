@@ -2,89 +2,50 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   assistantTextFromJsonStream,
-  buildConversationDigest,
   buildTitlePrompt,
   isTitleGenerationEnabled,
   sanitizeGeneratedTitle
 } from '../../src/acp/title.js'
 
-const user = (text: string) => ({ role: 'user', content: text })
-const assistant = (text: string) => ({
-  role: 'assistant',
-  content: [{ type: 'text', text }]
-})
-
-test('buildTitlePrompt: carries the session rules plus the conversation digest', () => {
-  const prompt = buildTitlePrompt('user: fix the flaky test\nassistant: Patched the retry loop.')
+test('buildTitlePrompt: carries the session rules, first prompt and assistant reply', () => {
+  const prompt = buildTitlePrompt({ userPrompt: 'fix the flaky test', assistantText: 'Patched the retry loop.' })
 
   assert.match(prompt, /Same language as the user/u)
   assert.match(prompt, /never cut a thought mid-way/u)
+  assert.match(prompt, /Use the assistant reply only to disambiguate/u)
   assert.doesNotMatch(prompt, /Maximum \d+ words/iu, 'the budget is language-neutral, not word-based')
   assert.match(prompt, /Help me fix the JWT parser crash.*→ "Fix JWT parser crash"/u)
   assert.match(prompt, /帮我修复.*→ "修复 JWT 解析崩溃"/u)
-  assert.match(
-    prompt,
-    /<conversation>\nuser: fix the flaky test\nassistant: Patched the retry loop\.\n<\/conversation>/u
-  )
+  assert.match(prompt, /<first_user_message>\nfix the flaky test\n<\/first_user_message>/u)
+  assert.match(prompt, /<assistant_reply>\nPatched the retry loop\.\n<\/assistant_reply>/u)
   assert.match(prompt, /Title:$/u)
 })
 
-test('buildConversationDigest: keeps user/assistant text and ignores tool results', () => {
-  const digest = buildConversationDigest([
-    user('fix the flaky test'),
-    assistant('Patched the retry loop.'),
-    { role: 'toolResult', toolName: 'bash', content: 'npm test' },
-    { role: 'custom', content: 'extension output' },
-    user('now update the docs'),
-    assistant('Updated the README.')
-  ])
+test('buildTitlePrompt: caps the first prompt at 800 UTF-8 bytes', () => {
+  const prompt = buildTitlePrompt({ userPrompt: '中'.repeat(400), assistantText: '' })
+  const match = /<first_user_message>\n([\s\S]*?)\n<\/first_user_message>/u.exec(prompt)
+  assert.ok(match)
 
-  assert.equal(
-    digest,
-    'user: fix the flaky test\nassistant: Patched the retry loop.\nuser: now update the docs\nassistant: Updated the README.'
-  )
+  const sent = match[1]!
+  assert.ok(Buffer.byteLength(sent, 'utf8') <= 800)
+  assert.doesNotMatch(sent, /\uFFFD/u)
 })
 
-test('buildConversationDigest: keeps only the final assistant answer of an exchange', () => {
-  const digest = buildConversationDigest([
-    user('refactor the title code'),
-    assistant('Looking at the current code.'),
-    assistant('Moved the digest builder into title.ts.')
-  ])
+test('buildTitlePrompt: caps the assistant excerpt at 300 characters and keeps its ends', () => {
+  const assistant = `${'a'.repeat(1_000)}TAIL`
+  const prompt = buildTitlePrompt({ userPrompt: 'fix the parser', assistantText: assistant })
+  const match = /<assistant_reply>\n([\s\S]*?)\n<\/assistant_reply>/u.exec(prompt)
+  assert.ok(match)
 
-  assert.equal(digest, 'user: refactor the title code\nassistant: Moved the digest builder into title.ts.')
+  const sent = match[1]!
+  assert.ok(Array.from(sent).length <= 300)
+  assert.match(sent, /…/u)
+  assert.match(sent, /TAIL$/u)
 })
 
-test('buildConversationDigest: keeps the first exchanges and the latest ones', () => {
-  const messages = Array.from({ length: 20 }, (_, index) => [
-    user(`question ${index + 1}`),
-    assistant(`answer ${index + 1}`)
-  ]).flat()
-
-  const digest = buildConversationDigest(messages)
-  assert.ok(digest)
-  assert.match(digest, /^user: question 1\nassistant: answer 1/u)
-  assert.match(digest, /user: question 20\nassistant: answer 20$/u)
-  assert.match(digest, /\[\.\.\.\]/u)
-  assert.ok(digest.length <= 3000)
-})
-
-test('buildConversationDigest: bounds a single long message but keeps both ends', () => {
-  const long = `${'a'.repeat(2000)}TAIL`
-  const digest = buildConversationDigest([user(long)])
-
-  assert.ok(digest)
-  assert.ok(digest.startsWith('user: aaa'))
-  assert.match(digest, /…/u)
-  assert.match(digest, /TAIL$/u)
-  assert.ok(digest.length <= 3000)
-})
-
-test('buildConversationDigest: has nothing to say without user text', () => {
-  assert.equal(buildConversationDigest([]), null)
-  assert.equal(buildConversationDigest([user('   ')]), null)
-  assert.equal(buildConversationDigest([assistant('An answer with no question.')]), null)
-  assert.equal(buildConversationDigest([{ role: 'toolResult', content: 'result' }]), null)
+test('buildTitlePrompt: omits an empty assistant reply', () => {
+  const prompt = buildTitlePrompt({ userPrompt: 'fix the parser', assistantText: '   ' })
+  assert.doesNotMatch(prompt, /<assistant_reply>/u)
 })
 
 test('sanitizeGeneratedTitle: reduces a model answer to a bare title', () => {

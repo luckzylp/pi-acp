@@ -5,12 +5,12 @@ import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 /**
  * Thread titles are generated out-of-band: pi has no title service (its
  * `set_session_name` RPC only renames), so the adapter asks a throwaway pi for a
- * one-line summary of the session's conversation. Mirrors Claude Code's ACP
- * adapter, which pushes a generated title when a turn ends.
+ * one-line title. Mirrors Claude Code's ACP adapter timing: one request after
+ * the first turn, using the first prompt and that turn's answer.
  *
- * The conversation is reduced to a bounded digest before it is sent: only user
- * prompts and assistant text, with the first exchanges and the latest ones kept
- * when the session is long. Tool results are never part of a title.
+ * The request input is deliberately small and one-shot: the first user prompt
+ * (at most 800 UTF-8 bytes) plus the first turn's assistant text (at most 300
+ * characters). A cancelled or failed first turn falls back to the prompt alone.
  */
 
 const TITLE_TIMEOUT_MS = 20_000
@@ -21,20 +21,20 @@ const TITLE_MAX_CHARS = 36
  * target. Anything longer than this is shortened at a clause boundary or
  * rejected, so the caller keeps the placeholder.
  */
-const TITLE_SAFETY_MAX_CHARS = 60
+const TITLE_SAFETY_MAX_CHARS = 48
 /** A clause prefix shorter than this is too lossy to stand in for the title. */
 const TITLE_MIN_PREFIX_CHARS = 20
-const CONTEXT_MAX_CHARS = 3_000
-const CONTEXT_MESSAGE_MAX_CHARS = 400
-const CONTEXT_MAX_EXCHANGES = 8
-const CONTEXT_ELISION = '[...]'
+/** The first prompt is capped in bytes, not characters: CJK costs three each. */
+const TITLE_USER_PROMPT_MAX_BYTES = 800
+/** The first turn's answer is context, not the subject; keep it short. */
+const TITLE_ASSISTANT_MAX_CHARS = 300
 
 const TITLE_SYSTEM_PROMPT = 'You name coding sessions. Reply with the title only.'
 
 // The budget is expressed in characters, not words: CJK and other unspaced
 // scripts have no word boundaries for a model to count. The prompt asks for a
 // complete short phrase; the sanitizer below never cuts a sentence in half.
-const TITLE_INSTRUCTIONS = `Generate a title for this coding session.
+const TITLE_INSTRUCTIONS = `Generate a short title for this coding session.
 
 Rules:
 - Same language as the user.
@@ -43,8 +43,8 @@ Rules:
 - Aim for 2-5 words (Latin) or 6-12 characters (CJK), around 20 characters total.
 - Keep the title a complete, understandable phrase; never cut a thought mid-way.
 - Keep only the action and the key technical names.
+- Use the assistant reply only to disambiguate the task; the user's message is the subject.
 - No "Title:" prefix, no quotes, no markdown, no trailing punctuation.
-- The conversation may be truncated; do not invent details.
 
 Examples:
 - "fix the flaky retry test in the auth suite" → "Fix flaky retry test"
@@ -59,8 +59,10 @@ export type SessionTitleRequest = {
   piCommand?: string
   provider?: string
   modelId?: string
-  /** Bounded digest of the session's user/assistant conversation. */
-  digest: string
+  /** First user message of the session. */
+  userPrompt: string
+  /** Assistant text produced during the first turn (empty when it failed). */
+  assistantText: string
   signal?: AbortSignal
 }
 
@@ -73,30 +75,7 @@ export function isTitleGenerationEnabled(): boolean {
   return !(raw === '0' || raw === 'false' || raw === 'off' || raw === 'no')
 }
 
-type Exchange = {
-  user: string
-  assistant?: string
-}
-
-type ConversationMessage = {
-  role?: unknown
-  content?: unknown
-}
-
-function messageText(content: unknown): string {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-
-  return content
-    .map(block => {
-      if (!block || typeof block !== 'object') return ''
-      const item = block as { type?: unknown; text?: unknown }
-      return item.type === 'text' && typeof item.text === 'string' ? item.text : ''
-    })
-    .join('')
-}
-
-function normalizeContextText(text: string): string {
+function normalizeText(text: string): string {
   return (
     text
       .replace(/\r\n?/gu, '\n')
@@ -107,8 +86,20 @@ function normalizeContextText(text: string): string {
   )
 }
 
-/** Keep both ends of a long message: the task usually opens it, the outcome closes it. */
-function clipContextText(text: string, maxChars: number): string {
+/** Cut a UTF-8 string to at most `maxBytes` without splitting a code point. */
+function truncateUtf8(text: string, maxBytes: number): string {
+  const bytes = Buffer.from(text, 'utf8')
+  if (bytes.length <= maxBytes) return text
+
+  // `end` is the first byte not kept; a continuation byte there means the cut
+  // landed inside a multi-byte character, so walk back to its lead byte.
+  let end = maxBytes
+  while (end > 0 && ((bytes[end] ?? 0) & 0xc0) === 0x80) end -= 1
+  return bytes.subarray(0, end).toString('utf8')
+}
+
+/** Keep both ends of a long excerpt, bounded by code points. */
+function clipChars(text: string, maxChars: number): string {
   const chars = Array.from(text)
   if (chars.length <= maxChars) return text
 
@@ -118,111 +109,20 @@ function clipContextText(text: string, maxChars: number): string {
   return chars.slice(0, head).join('') + '…' + (tail > 0 ? chars.slice(-tail).join('') : '')
 }
 
-function toExchanges(messages: readonly unknown[]): Exchange[] {
-  const exchanges: Exchange[] = []
+export function buildTitlePrompt(request: Pick<SessionTitleRequest, 'userPrompt' | 'assistantText'>): string {
+  const parts = [
+    TITLE_INSTRUCTIONS,
+    '',
+    '<first_user_message>',
+    truncateUtf8(normalizeText(request.userPrompt), TITLE_USER_PROMPT_MAX_BYTES),
+    '</first_user_message>'
+  ]
 
-  for (const raw of messages) {
-    if (!raw || typeof raw !== 'object') continue
-    const message = raw as ConversationMessage
-    const text = normalizeContextText(messageText(message.content))
+  const assistant = clipChars(normalizeText(request.assistantText), TITLE_ASSISTANT_MAX_CHARS)
+  if (assistant) parts.push('', '<assistant_reply>', assistant, '</assistant_reply>')
 
-    if (message.role === 'user') {
-      const user = clipContextText(text, CONTEXT_MESSAGE_MAX_CHARS)
-      if (user) exchanges.push({ user })
-      continue
-    }
-
-    // Only the final assistant answer of an exchange is useful to a title; a
-    // turn can contain several assistant messages around tool calls.
-    if (message.role === 'assistant') {
-      const assistant = clipContextText(text, CONTEXT_MESSAGE_MAX_CHARS)
-      if (!assistant) continue
-      const current = exchanges.at(-1)
-      if (current) current.assistant = assistant
-      continue
-    }
-
-    // toolResult/custom/system/compaction messages are not the conversation.
-  }
-
-  return exchanges
-}
-
-function selectExchanges(exchanges: readonly Exchange[]): { selected: Exchange[]; elided: boolean } {
-  if (exchanges.length <= CONTEXT_MAX_EXCHANGES) {
-    return { selected: [...exchanges], elided: false }
-  }
-
-  // A session's opening exchange defines it; its latest exchanges define what
-  // the user is doing now. The middle is the least valuable part of a title.
-  return {
-    selected: [...exchanges.slice(0, 2), ...exchanges.slice(-(CONTEXT_MAX_EXCHANGES - 2))],
-    elided: true
-  }
-}
-
-function exchangeLines(exchanges: readonly Exchange[], elided: boolean): string[] {
-  const lines: string[] = []
-
-  exchanges.forEach((exchange, index) => {
-    if (elided && index === 2) lines.push(CONTEXT_ELISION)
-    lines.push(`user: ${exchange.user}`)
-    if (exchange.assistant) lines.push(`assistant: ${exchange.assistant}`)
-  })
-
-  return lines
-}
-
-function boundLines(lines: readonly string[], maxChars: number): string | null {
-  const joined = lines.join('\n')
-  if (joined.length <= maxChars) return joined
-
-  const marker = CONTEXT_ELISION
-  let budget = maxChars - marker.length - 2
-  const head: string[] = []
-
-  for (const line of lines) {
-    if (budget < line.length + 1) break
-    head.push(line)
-    budget -= line.length + 1
-  }
-
-  const tail: string[] = []
-  for (let index = lines.length - 1; index >= head.length; index -= 1) {
-    const line = lines[index]!
-    if (budget < line.length + 1) break
-    tail.unshift(line)
-    budget -= line.length + 1
-  }
-
-  const bounded = [...head, marker, ...tail].join('\n')
-  return bounded || null
-}
-
-/**
- * Reduce pi's session messages (`get_messages`) to a bounded digest:
- *
- * ```text
- * user: fix the JWT parser crash
- * assistant: I patched tokenize() and added a regression test.
- * [...]
- * user: now update the docs
- * assistant: The docs now describe the new tokenizer.
- * ```
- *
- * Only user/assistant text crosses; tool results and custom/system messages do
- * not. A long session keeps its first two exchanges and its latest ones.
- */
-export function buildConversationDigest(messages: readonly unknown[]): string | null {
-  const exchanges = toExchanges(messages)
-  if (exchanges.length === 0) return null
-
-  const { selected, elided } = selectExchanges(exchanges)
-  return boundLines(exchangeLines(selected, elided), CONTEXT_MAX_CHARS)
-}
-
-export function buildTitlePrompt(digest: string): string {
-  return [TITLE_INSTRUCTIONS, '', '<conversation>', digest, '</conversation>', '', 'Title:'].join('\n')
+  parts.push('', 'Title:')
+  return parts.join('\n')
 }
 
 /**
@@ -350,12 +250,12 @@ const BOUNDARY_WORDS: readonly string[] = [
   'in order to'
 ]
 
+const BOUNDARY_PUNCTUATION = /[,;:—–，、；：。！？]/u
+
 function endsDangling(title: string): boolean {
   const match = /([A-Za-z][A-Za-z'-]*)\s*$/u.exec(title)
   return match !== null && DANGLING_END.has(match[1]!.toLowerCase())
 }
-
-const BOUNDARY_PUNCTUATION = /[,;:—–，、；：。！？]/u
 
 /** Every sentence/clause boundary in the title, as the prefix before it. */
 function boundaryPrefixes(title: string): string[] {
@@ -590,6 +490,6 @@ export async function generateSessionTitle(request: SessionTitleRequest): Promis
     child.stdin?.on('error', () => {
       // pi may exit before reading stdin; the close handler reports the outcome.
     })
-    child.stdin?.end(buildTitlePrompt(request.digest))
+    child.stdin?.end(buildTitlePrompt(request))
   })
 }
