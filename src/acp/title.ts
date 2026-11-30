@@ -14,16 +14,10 @@ import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
  */
 
 const TITLE_TIMEOUT_MS = 20_000
-/** Preferred title length in code points. */
+/** Hard cap in code points; the prompt asks for less, this only catches outliers. */
 const TITLE_MAX_CHARS = 36
-/**
- * Safety valve: a complete title is never cut mid-thought just to reach the
- * target. Anything longer than this is shortened at a clause boundary or
- * rejected, so the caller keeps the placeholder.
- */
-const TITLE_SAFETY_MAX_CHARS = 48
-/** A clause prefix shorter than this is too lossy to stand in for the title. */
-const TITLE_MIN_PREFIX_CHARS = 20
+/** The soft target the prompt asks for; the hard cap above still applies. */
+const PREFERRED_TITLE_CHARS = 28
 /** The first prompt is capped in bytes, not characters: CJK costs three each. */
 const TITLE_USER_PROMPT_MAX_BYTES = 800
 /** The first turn's answer is context, not the subject; keep it short. */
@@ -34,15 +28,17 @@ const TITLE_SYSTEM_PROMPT = 'You name coding sessions. Reply with the title only
 // The budget is expressed in characters, not words: CJK and other unspaced
 // scripts have no word boundaries for a model to count. The prompt asks for a
 // complete short phrase; the sanitizer below never cuts a sentence in half.
-const TITLE_INSTRUCTIONS = `Generate a short title for this coding session.
+const TITLE_INSTRUCTIONS = `Generate a short, complete title for this coding session.
 
 Rules:
 - Same language as the user.
-- Write a title, not a sentence: name the action and the object.
+- Write a title, not a sentence: state the task as an action and its object.
 - Drop background, conditions and consequences ("when...", "because...", "so that...").
-- Aim for 2-5 words (Latin) or 6-12 characters (CJK), around 20 characters total.
-- Keep the title a complete, understandable phrase; never cut a thought mid-way.
-- Keep only the action and the key technical names.
+- Be concise, but keep every word the meaning needs.
+- Prefer 2-6 words (or the equivalent in your language).
+- Aim for ${String(PREFERRED_TITLE_CHARS)} characters or fewer; never exceed ${String(TITLE_MAX_CHARS)}.
+- Preserve important technical names.
+- Never end mid-word or on a dangling connector.
 - Use the assistant reply only to disambiguate the task; the user's message is the subject.
 - No "Title:" prefix, no quotes, no markdown, no trailing punctuation.
 
@@ -133,48 +129,45 @@ export function buildTitlePrompt(request: Pick<SessionTitleRequest, 'userPrompt'
  * Bare "help" is deliberately absent: "Help menu rewrite" names a real feature.
  */
 const FILLER_PREFIX =
-  /^(?:please\b|pls\b|kindly\b|help\s+me\b|help\s+to\b|can\s+you\b|could\s+you\b|would\s+you\b|请问|请|帮我|帮忙|麻烦)[,，!！\s]*/iu
+  /^(?:please\b|pls\b|kindly\b|help\s+me\b|help\s+to\b|can\s+you\b|could\s+you\b|would\s+you\b|请问|请(?!求)|帮我|帮忙|麻烦(?!的))[,，!！\s]*/iu
 
-/** A prefix ending in one of these is a cut sentence, not a title. */
-const DANGLING_END: ReadonlySet<string> = new Set([
+/**
+ * Words that cannot carry the end of a complete title. This is kimi-code-acp's
+ * set plus the clause connectors that would otherwise read as a cut sentence
+ * ("… crash when"). Phrasal-verb particles (`in`, `on`, `up`, `off`, `out`)
+ * stay out: "Log in" is a complete title.
+ */
+const DANGLING_ENDINGS: ReadonlySet<string> = new Set([
   'a',
   'an',
   'the',
   'and',
   'or',
   'but',
-  'nor',
   'for',
-  'so',
-  'yet',
-  'in',
-  'on',
-  'at',
-  'to',
-  'of',
   'with',
   'without',
+  'of',
+  'to',
   'from',
+  'at',
   'by',
   'as',
-  'into',
-  'onto',
-  'over',
-  'under',
+  'via',
+  'using',
+  'than',
+  'because',
   'about',
   'after',
   'before',
+  'between',
+  'through',
   'during',
-  'via',
+  'against',
   'per',
-  'than',
   'when',
   'while',
-  'because',
   'if',
-  'since',
-  'although',
-  'though',
   'unless',
   'until',
   'where',
@@ -205,132 +198,77 @@ const DANGLING_END: ReadonlySet<string> = new Set([
   'should',
   'may',
   'might',
-  'must',
-  'not'
+  'must'
 ])
 
-/** Words a title can be cut before while still leaving a complete phrase. */
-const BOUNDARY_WORDS: readonly string[] = [
-  'when',
-  'while',
-  'because',
-  'if',
-  'unless',
-  'although',
-  'though',
-  'since',
-  'after',
-  'before',
-  'which',
-  'that',
-  'who',
-  'whom',
-  'whose',
-  'where',
-  'with',
-  'without',
-  'for',
-  'in',
-  'on',
-  'at',
-  'by',
-  'from',
-  'using',
-  'via',
-  'into',
-  'over',
-  'under',
-  'about',
-  'and',
-  'or',
-  'to',
-  'of',
-  'as',
-  'so that',
-  'in order to'
-]
-
-const BOUNDARY_PUNCTUATION = /[,;:—–，、；：。！？]/u
-
-function endsDangling(title: string): boolean {
-  const match = /([A-Za-z][A-Za-z'-]*)\s*$/u.exec(title)
-  return match !== null && DANGLING_END.has(match[1]!.toLowerCase())
-}
-
-/** Every sentence/clause boundary in the title, as the prefix before it. */
-function boundaryPrefixes(title: string): string[] {
-  const prefixes: string[] = []
-  const lower = title.toLowerCase()
-
-  for (let index = 0; index < title.length; index += 1) {
-    if (BOUNDARY_PUNCTUATION.test(title[index]!)) prefixes.push(title.slice(0, index))
+/** Drop trailing connector words until the title can stand on its own. */
+function trimDangling(title: string): string {
+  const words = title.split(/\s+/)
+  while (words.length > 1) {
+    const last = words[words.length - 1]?.toLowerCase().replace(/[.,;:!?]+$/u, '')
+    if (last === undefined || !DANGLING_ENDINGS.has(last)) break
+    words.pop()
   }
-
-  for (const word of BOUNDARY_WORDS) {
-    const needle = ` ${word} `
-    let index = lower.indexOf(needle)
-    while (index !== -1) {
-      prefixes.push(title.slice(0, index))
-      index = lower.indexOf(needle, index + 1)
-    }
-  }
-
-  return prefixes
+  return words.join(' ').trim()
 }
 
-/** A boundary prefix that can stand on its own, or null when too short/loose. */
-function cleanPrefix(raw: string): string | null {
-  const prefix = raw.replace(/[\s,;:—–，、；：。！？…-]+$/u, '').trim()
-  if (Array.from(prefix).length < TITLE_MIN_PREFIX_CHARS) return null
-  if (!/[\p{L}\p{N}]/u.test(prefix)) return null
-  if (endsDangling(prefix)) return null
-  return prefix
-}
+/** A clause separator wins over a space when shortening a long title. */
+const CLAUSE_SEPARATORS: ReadonlySet<string> = new Set([
+  '，',
+  ',',
+  '；',
+  ';',
+  '。',
+  '！',
+  '？',
+  '!',
+  '?',
+  '：',
+  ':',
+  '—',
+  '–'
+])
 
-function bestPrefix(title: string, maxChars: number): string | null {
-  let best: string | null = null
-  let bestLength = 0
-
-  for (const raw of boundaryPrefixes(title)) {
-    const prefix = cleanPrefix(raw)
-    if (!prefix) continue
-    const length = Array.from(prefix).length
-    if (length > maxChars || length <= bestLength) continue
-    best = prefix
-    bestLength = length
-  }
-
-  return best
-}
+/** A space boundary is only safe between words of a space-delimited script. */
+const CJK_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
 
 /**
- * Keep the title complete:
- * - at or under the target, return it whole (unless it ends mid-sentence);
- * - over the target, prefer the longest clause prefix that fits the target;
- * - otherwise keep a complete title up to the safety cap;
- * - otherwise shorten at a clause prefix within the safety cap, or reject it.
- *
- * It never slices a sentence at an arbitrary character: a title it cannot
- * shorten safely becomes `null`, and the caller keeps the placeholder.
+ * Fit a title into the hard cap without cutting a word. A clause boundary
+ * wins; a space boundary is next; a single unbroken token that does not fit is
+ * rejected rather than returned as a fragment.
  */
-function shortenTitle(title: string): string | null {
-  const length = Array.from(title).length
+function fitTitle(title: string, maxChars: number): string | undefined {
+  const chars = [...title]
+  if (chars.length <= maxChars) return title
 
-  if (length > TITLE_MAX_CHARS) {
-    const target = bestPrefix(title, TITLE_MAX_CHARS)
-    if (target) return target
+  const head = chars.slice(0, maxChars).join('')
+  // The first separator that leaves a usable clause gives the shortest
+  // complete title; a later one may append a bare noun ("lock: renewal").
+  for (let index = 1; index < head.length; index += 1) {
+    if (!CLAUSE_SEPARATORS.has(head[index]!)) continue
+    const candidate = trimDangling(head.slice(0, index).trim())
+    if ([...candidate].length >= 3) return candidate
   }
 
-  if (length <= TITLE_SAFETY_MAX_CHARS && !endsDangling(title)) return title
+  // A CJK clause has no spaces; cutting at one would land mid-phrase (e.g.
+  // "修复…导致 JWT"). Keep the placeholder instead.
+  if (CJK_SCRIPT.test(title)) return undefined
 
-  return bestPrefix(title, TITLE_SAFETY_MAX_CHARS)
+  const space = head.lastIndexOf(' ')
+  if (space >= 7) {
+    const candidate = trimDangling(head.slice(0, space).trim())
+    if ([...candidate].length >= 8) return candidate
+  }
+
+  return undefined
 }
 
 /**
  * Turn a model answer into a bare title line: first non-empty line, no
  * `Title:`-style label, no markdown, no wrapping quotes, no leading filler, no
- * trailing punctuation. Length is handled by {@link shortenTitle}, which keeps
- * the title a complete phrase instead of cutting it mid-sentence.
+ * trailing punctuation, no dangling connector, and at most `TITLE_MAX_CHARS`
+ * code points. A title that would only fit by cutting a word is rejected so
+ * the caller keeps the placeholder.
  */
 export function sanitizeGeneratedTitle(raw: string): string | null {
   const line = raw
@@ -341,7 +279,7 @@ export function sanitizeGeneratedTitle(raw: string): string | null {
   if (!line) return null
 
   let title = line
-    .replace(/^(?:session\s+)?(?:title|标题|主题)\s*[:：]\s*/iu, '')
+    .replace(/^(?:session\s+)?(?:title|标题|主题)\s*(?:[:：]|\s-\s)\s*/iu, '')
     .replace(/^[#>*\s]+/u, '')
     .replace(/\*\*|__/gu, '')
     .replace(/`/gu, '')
@@ -355,10 +293,11 @@ export function sanitizeGeneratedTitle(raw: string): string | null {
   }
   if (stripped && /^[a-z]/u.test(title)) title = title.charAt(0).toUpperCase() + title.slice(1)
 
-  title = title.replace(/[\s.,;:!?、，。；：！？…-]+$/gu, '').trim()
-  if (!title) return null
+  title = trimDangling(title.replace(/[\s.,;:!?、，。；：！？…-]+$/gu, '').trim())
+  if (title.length === 0) return null
+  if (/^(?:untitled|new session|session|title|session title|no title)$/i.test(title)) return null
 
-  return shortenTitle(title)
+  return fitTitle(title, TITLE_MAX_CHARS) ?? null
 }
 
 function titleRequestArgs(request: SessionTitleRequest): string[] {

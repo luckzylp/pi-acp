@@ -11,7 +11,8 @@ test('buildTitlePrompt: carries the session rules, first prompt and assistant re
   const prompt = buildTitlePrompt({ userPrompt: 'fix the flaky test', assistantText: 'Patched the retry loop.' })
 
   assert.match(prompt, /Same language as the user/u)
-  assert.match(prompt, /never cut a thought mid-way/u)
+  assert.match(prompt, /Never end mid-word or on a dangling connector/u)
+  assert.match(prompt, /Aim for 28 characters or fewer; never exceed 36/u)
   assert.match(prompt, /Use the assistant reply only to disambiguate/u)
   assert.doesNotMatch(prompt, /Maximum \d+ words/iu, 'the budget is language-neutral, not word-based')
   assert.match(prompt, /Help me fix the JWT parser crash.*→ "Fix JWT parser crash"/u)
@@ -58,7 +59,14 @@ test('sanitizeGeneratedTitle: reduces a model answer to a bare title', () => {
   assert.equal(sanitizeGeneratedTitle('Fix JWT parser crash…'), 'Fix JWT parser crash')
 })
 
-test('sanitizeGeneratedTitle: shortens at a clause boundary, never mid-thought', () => {
+test('sanitizeGeneratedTitle: trims dangling connectors before fitting', () => {
+  assert.equal(sanitizeGeneratedTitle('Fix the'), 'Fix')
+  assert.equal(sanitizeGeneratedTitle('Fix the parser bug for'), 'Fix the parser bug')
+  assert.equal(sanitizeGeneratedTitle('Support Node and'), 'Support Node')
+  assert.equal(sanitizeGeneratedTitle('Log in'), 'Log in')
+})
+
+test('sanitizeGeneratedTitle: fits a long title at a clause or space boundary', () => {
   assert.equal(
     sanitizeGeneratedTitle('Help me fix the JWT parser crash when the token has two dots'),
     'Fix the JWT parser crash'
@@ -70,29 +78,36 @@ test('sanitizeGeneratedTitle: shortens at a clause boundary, never mid-thought',
   )
   assert.equal(
     sanitizeGeneratedTitle('Please investigate why the build script is so slow in this repository'),
-    'Investigate why the build script is so slow'
+    'Investigate why the build script'
   )
   assert.equal(
     sanitizeGeneratedTitle('Refactor the session title generation pipeline to use the configured provider model'),
-    'Refactor the session title generation pipeline'
+    'Refactor the session title'
   )
+  assert.equal(sanitizeGeneratedTitle('Implement Redis lock: renewal, timeout and monitoring'), 'Implement Redis lock')
 })
 
-test('sanitizeGeneratedTitle: rejects a title that would need a mid-sentence cut', () => {
-  assert.equal(sanitizeGeneratedTitle('Fix the'), null)
+test('sanitizeGeneratedTitle: never returns a title longer than 36 characters', () => {
+  const samples = [
+    'Implement WebSocket reconnection with exponential backoff',
+    'Add Redis-backed distributed lock with automatic renewal and timeout release',
+    'Refactor the session title generation pipeline to use the configured provider model'
+  ]
+
+  for (const sample of samples) {
+    const title = sanitizeGeneratedTitle(sample)
+    assert.ok(title)
+    assert.ok(Array.from(title).length <= 36, `${title} exceeds 36 characters`)
+  }
+})
+
+test('sanitizeGeneratedTitle: rejects a title that cannot be fitted without cutting a word', () => {
+  assert.equal(sanitizeGeneratedTitle('x'.repeat(40)), null)
+  assert.equal(sanitizeGeneratedTitle('修复'.repeat(40)), null)
   assert.equal(
-    sanitizeGeneratedTitle('Refactor legacy authentication middleware implementation details thoroughly'),
+    sanitizeGeneratedTitle('修复当令牌包含两个点的时候导致 JWT 解析器崩溃的问题并且顺便加上完整的回归测试用例'),
     null
   )
-  assert.equal(sanitizeGeneratedTitle('修复'.repeat(40)), null)
-})
-
-test('sanitizeGeneratedTitle: keeps a complete title up to the safety cap instead of cutting it', () => {
-  const cjk = '修复当令牌包含两个点的时候导致 JWT 解析器崩溃的问题并且顺便加上完整的回归测试用例'
-  assert.equal(sanitizeGeneratedTitle(cjk), cjk)
-
-  const latin = 'Refactor the session title generation pipeline'
-  assert.equal(sanitizeGeneratedTitle(latin), latin)
 })
 
 test('sanitizeGeneratedTitle: shortens a long unspaced title only at punctuation', () => {
@@ -111,12 +126,16 @@ test('sanitizeGeneratedTitle: rejects blank answers', () => {
 
 test('sanitizeGeneratedTitle: strips labels, markdown and leading filler in either language', () => {
   assert.equal(sanitizeGeneratedTitle('Session title: Add Docker support'), 'Add Docker support')
+  assert.equal(sanitizeGeneratedTitle('Session title - Fix the parser'), 'Fix the parser')
   assert.equal(sanitizeGeneratedTitle('主题：排查构建慢。'), '排查构建慢')
+  assert.equal(sanitizeGeneratedTitle('Title-case the headers'), 'Title-case the headers')
   assert.equal(sanitizeGeneratedTitle('Fix `JWT` parser for **two-dot** tokens'), 'Fix JWT parser for two-dot tokens')
   assert.equal(sanitizeGeneratedTitle('Help me fix the JWT parser crash'), 'Fix the JWT parser crash')
   assert.equal(sanitizeGeneratedTitle('Please, add Docker support'), 'Add Docker support')
   assert.equal(sanitizeGeneratedTitle('请帮我修复 JWT 解析器崩溃'), '修复 JWT 解析器崩溃')
   assert.equal(sanitizeGeneratedTitle('请问 WebSocket 重连怎么做'), 'WebSocket 重连怎么做')
+  assert.equal(sanitizeGeneratedTitle('请求重试机制'), '请求重试机制')
+  assert.equal(sanitizeGeneratedTitle('麻烦的构建脚本'), '麻烦的构建脚本')
   assert.equal(sanitizeGeneratedTitle('Help menu rewrite'), 'Help menu rewrite')
   assert.equal(sanitizeGeneratedTitle('Please'), null)
 })

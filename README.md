@@ -37,7 +37,7 @@ Expect some minor breaking changes.
   - When the first turn ends, `pi-acp` asks for one title using the first prompt plus that turn's answer, so a vague first prompt ("look at this project") can be sharpened by what the agent found
   - The request is one small throwaway `pi --print` run (no session, tools, extensions, MCP servers or context files) with the session's current model; the prompt is capped at 800 UTF-8 bytes and the answer at 300 characters
   - It is one attempt per session: a failed or empty generation keeps the persisted placeholder and is not retried. A cancelled or failed first turn falls back to the prompt alone
-  - Titles follow the user's language and aim for under 20 characters: the adapter strips `Title:` labels, markdown and leading filler ("Please", "Help me", "请", "帮我"), then shortens only at a clause boundary — target 36, a complete title up to 48, and a title it cannot shorten safely is rejected rather than cut mid-thought
+  - Titles follow the user's language and target 28 characters: the prompt asks for 2-6 words or the equivalent; the adapter strips `Title:` labels, markdown and leading filler ("Please", "Help me", "请", "帮我"), trims dangling connectors, and fits the result into a hard 36-character cap at a clause or space boundary — a title that cannot be fitted without cutting a word is rejected rather than returned as a fragment
   - An explicit rename always wins: `/name`, a title restored by `session/load`, or a name set by pi (TUI, extension) disables generation for that session and aborts an in-flight request
   - Disable it entirely with `PI_ACP_AUTO_TITLE=0` (the first-prompt name is kept)
 - Skills are loaded by pi directly and are available in ACP sessions
