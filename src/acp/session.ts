@@ -22,6 +22,7 @@ import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
 import {
+  buildConversationDigest,
   generateSessionTitle,
   isTitleGenerationEnabled,
   sanitizeGeneratedTitle,
@@ -534,6 +535,8 @@ export class PiAcpSession {
       // An explicit rename wins: it must never be replaced by a generated title.
       this.titleSource = 'fixed'
       this.assignedTitles.add(name)
+      // Stop a title request already in flight; the session is named now.
+      this.titleAbort.abort()
       await this.proc.setSessionName(name)
       this.publishTitle(name)
     })
@@ -546,6 +549,7 @@ export class PiAcpSession {
   async restoreTitle(title: string): Promise<void> {
     this.titleSource = 'fixed'
     this.assignedTitles.add(title)
+    this.titleAbort.abort()
     await this.publishTitle(title, null)
   }
 
@@ -592,9 +596,11 @@ export class PiAcpSession {
   }
 
   /**
-   * Summarize the turn that just settled and push the result as `session_info_update`.
-   * Timing mirrors Claude Code's ACP adapter (title at turn end) instead of the
-   * first-prompt placeholder every ACP client starts with.
+   * Summarize the session when a turn ends and push the result as
+   * `session_info_update`. Timing mirrors Claude Code's ACP adapter (title at
+   * turn end) instead of the first-prompt placeholder every ACP client starts
+   * with. The request reads the session's conversation, not just the first
+   * prompt, so a retry after a later turn sees more context.
    */
   private maybeGenerateTitle(reason: StopReason): void {
     if (!this.titleGenerator || this.disposed) return
@@ -604,33 +610,31 @@ export class PiAcpSession {
     if (this.titleGenerationAttempts >= MAX_TITLE_GENERATION_ATTEMPTS) return
     if (!this.firstPromptText) return
 
-    // Capture the finished turn's text before a queued prompt resets it.
-    const userPrompt = this.firstPromptText
-    const assistantText = this.turnAssistantText
-
     this.titleGenerationAttempts += 1
     this.titleGenerationInFlight = true
 
-    void this.runTitleGeneration(userPrompt, assistantText).finally(() => {
+    void this.runTitleGeneration().finally(() => {
       this.titleGenerationInFlight = false
     })
   }
 
-  private async runTitleGeneration(userPrompt: string, assistantText: string): Promise<void> {
+  private async runTitleGeneration(): Promise<void> {
     const generator = this.titleGenerator
     if (!generator) return
 
     try {
       const model = await this.readSessionModel()
-      if (this.disposed || this.titleSource === 'fixed' || this.titleSource === 'generated') return
+      if (this.isTitleStale()) return
+
+      const digest = await this.readConversationDigest()
+      if (!digest || this.isTitleStale()) return
 
       const title = await generator({
         cwd: this.cwd,
         piCommand: this.piCommand,
         provider: model.provider,
         modelId: model.id,
-        userPrompt,
-        assistantText,
+        digest,
         signal: this.titleAbort.signal
       })
 
@@ -649,6 +653,33 @@ export class PiAcpSession {
     } catch {
       // Titling is auxiliary; a failed request leaves the placeholder in place.
     }
+  }
+
+  private isTitleStale(): boolean {
+    return this.disposed || this.titleSource === 'fixed' || this.titleSource === 'generated'
+  }
+
+  /** pi's own message list; the tool-result and custom messages are filtered by the digest. */
+  private async readConversationDigest(): Promise<string | null> {
+    try {
+      const data = (await this.proc.getMessages()) as { messages?: unknown } | null
+      const messages = Array.isArray(data?.messages) ? data.messages : []
+      const digest = buildConversationDigest(messages)
+      if (digest) return digest
+    } catch {
+      // Older pi builds or a transient RPC failure: fall back to what the ACP
+      // session already captured from this turn.
+    }
+
+    return this.fallbackConversationDigest()
+  }
+
+  private fallbackConversationDigest(): string | null {
+    if (!this.firstPromptText) return null
+    return buildConversationDigest([
+      { role: 'user', content: this.firstPromptText },
+      { role: 'assistant', content: this.turnAssistantText }
+    ])
   }
 
   private async readSessionModel(): Promise<{ provider?: string; id?: string }> {
@@ -844,7 +875,10 @@ export class PiAcpSession {
         const name = (ev as { name?: unknown }).name
         // A name we did not write came from the client, pi's TUI, or an extension:
         // treat it as authoritative and stop generating titles for this session.
-        if (typeof name === 'string' && !this.assignedTitles.has(name)) this.titleSource = 'fixed'
+        if (typeof name === 'string' && !this.assignedTitles.has(name)) {
+          this.titleSource = 'fixed'
+          this.titleAbort.abort()
+        }
         if (typeof name === 'string' || name === undefined) this.publishTitle(name ?? null)
         break
       }

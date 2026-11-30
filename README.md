@@ -34,10 +34,12 @@ Expect some minor breaking changes.
   - Right after compaction pi may not have a trustworthy token count yet, so the client keeps the previous value until the next model response
 - Thread titles
   - A new session is named from its first prompt right away, so the thread is never unnamed while the first turn runs
-  - When that turn ends, `pi-acp` summarizes the session and replaces the placeholder with a generated title, pushed as ACP `session_info_update` and persisted through pi's `set_session_name`, so the `pi` CLI and the ACP client show the same name
-  - Timing mirrors Claude Code's ACP adapter ("push session title updates at turn end"): the title request starts after the `session/prompt` stop reason is delivered, and a title is generated at most once per session
-  - Generation uses a throwaway `pi --print` run (no session, tools, extensions, MCP servers or context files) with the session's current model, so it costs one small extra request per session and never touches the conversation
-  - An explicit rename always wins: `/name`, a title restored by `session/load`, or a name set by pi (TUI, extension) disables generation for that session
+  - When a turn ends, `pi-acp` summarizes the session's actual conversation — not just the first prompt — and replaces the placeholder with a generated title, pushed as ACP `session_info_update` and persisted through pi's `set_session_name`, so the `pi` CLI and the ACP client show the same name
+  - The title request reads pi's session messages (`get_messages`) and sends only a bounded digest: user prompts and assistant text, first exchanges plus the latest ones, at most 3,000 characters; tool results, file contents and terminal output are never included
+  - Titles are as short as the task allows and in the user's language: the prompt asks for under 20 characters, complete phrases and shows English and Chinese examples; the adapter strips `Title:` labels, markdown and leading filler ("Please", "Help me", "请", "帮我"), then shortens only at a clause boundary — targeting 36 characters, keeping a complete title up to 60 rather than cutting a thought mid-way, and rejecting one it cannot shorten safely
+  - Timing mirrors Claude Code's ACP adapter ("push session title updates at turn end"): the title request starts after the `session/prompt` stop reason is delivered. The first attempt happens after the first turn; if it fails or returns an empty title, a later turn retries with more context (at most 3 attempts), and a generated title is never regenerated
+  - Generation uses a throwaway `pi --print` run (no session, tools, extensions, MCP servers or context files) with the session's current model, so it costs one small extra request per successful title and never touches the conversation
+  - An explicit rename always wins: `/name`, a title restored by `session/load`, or a name set by pi (TUI, extension) disables generation for that session and aborts an in-flight request
   - Disable it entirely with `PI_ACP_AUTO_TITLE=0` (the first-prompt name is kept)
 - Skills are loaded by pi directly and are available in ACP sessions
 - (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated.
@@ -130,7 +132,7 @@ Point your ACP client to the built `dist/index.js`:
 - When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
 
 - `PI_ACP_AUTO_TITLE=0` disables generated thread titles (`0`, `false`, `off`, `no` are all accepted).
-- Default: unset means enabled. Sessions then keep the title derived from their first prompt.
+- Default: unset means enabled. Sessions are then titled from a bounded digest of their conversation; only user prompts and assistant text are sent.
 
 - `PI_ACP_PI_COMMAND` overrides the `pi` executable. It is also used for the title request.
 

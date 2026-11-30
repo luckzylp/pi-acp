@@ -10,6 +10,7 @@ type Harness = {
   session: PiAcpSession
   requests: SessionTitleRequest[]
   assignedNames: string[]
+  messages: unknown[]
   generatorCalls: () => number
 }
 
@@ -24,11 +25,13 @@ function createHarness(
   const proc = new FakePiRpcProcess() as any
   const assignedNames: string[] = []
   const requests: SessionTitleRequest[] = []
+  const messages: unknown[] = []
 
   proc.getState = async () => ({})
   proc.setSessionName = async (name: string) => {
     assignedNames.push(name)
   }
+  proc.getMessages = async () => ({ messages })
 
   const session: PiAcpSession = new PiAcpSession({
     sessionId: 's1',
@@ -46,7 +49,7 @@ function createHarness(
     }
   })
 
-  return { conn, proc, session, requests, assignedNames, generatorCalls: () => requests.length }
+  return { conn, proc, session, requests, assignedNames, messages, generatorCalls: () => requests.length }
 }
 
 async function flush(): Promise<void> {
@@ -58,11 +61,13 @@ async function runTurn(harness: Harness, message: string, assistantText = 'Done.
   const prompt = harness.session.prompt(message, [], message)
   await new Promise(resolve => setImmediate(resolve))
 
+  harness.messages.push({ role: 'user', content: message })
   harness.proc.emit({ type: 'agent_start' })
   harness.proc.emit({
     type: 'message_update',
     assistantMessageEvent: { type: 'text_delta', delta: assistantText }
   })
+  harness.messages.push({ role: 'assistant', content: [{ type: 'text', text: assistantText }] })
   harness.proc.emit({ type: 'agent_end' })
   harness.proc.emit({ type: 'agent_settled' })
 
@@ -83,13 +88,42 @@ test('PiAcpSession: generates a thread title when the first turn ends', async ()
   const request = harness.requests[0]!
   assert.equal(request.cwd, process.cwd())
   assert.equal(request.piCommand, 'pi-test')
-  assert.equal(request.userPrompt, 'the jwt check is broken, please fix it')
-  assert.equal(request.assistantText, 'Done.')
+  assert.equal(request.digest, 'user: the jwt check is broken, please fix it\nassistant: Done.')
   assert.ok(request.signal)
 
   // The first-prompt placeholder is replaced by the generated title.
   assert.deepEqual(harness.assignedNames, ['the jwt check is broken, please fix it', 'Fix JWT verification'])
   assert.deepEqual(titles(harness.conn), ['the jwt check is broken, please fix it', 'Fix JWT verification'])
+})
+
+test('PiAcpSession: retries with the accumulated conversation context', async () => {
+  const harness = createHarness({
+    generate: async () => {
+      throw new Error('pi title request failed')
+    }
+  })
+
+  await runTurn(harness, 'first task', 'first answer')
+  await runTurn(harness, 'second task', 'second answer')
+  await runTurn(harness, 'third task', 'third answer')
+
+  assert.equal(harness.generatorCalls(), 3)
+  const last = harness.requests.at(-1)!
+  assert.match(last.digest, /^user: first task\nassistant: first answer/u)
+  assert.match(last.digest, /user: second task\nassistant: second answer/u)
+  assert.match(last.digest, /user: third task\nassistant: third answer$/u)
+})
+
+test('PiAcpSession: falls back to the in-memory turn when get_messages fails', async () => {
+  const harness = createHarness({ generate: async () => 'Fallback title' })
+  harness.proc.getMessages = async () => {
+    throw new Error('get_messages failed')
+  }
+
+  await runTurn(harness, 'fix the parser', 'Patched the parser.')
+
+  const request = harness.requests[0]!
+  assert.equal(request.digest, 'user: fix the parser\nassistant: Patched the parser.')
 })
 
 test('PiAcpSession: generates the title after the stop reason is delivered', async () => {
@@ -130,6 +164,30 @@ test('PiAcpSession: never overwrites an explicit rename', async () => {
 
   assert.equal(harness.generatorCalls(), 0)
   assert.deepEqual(harness.assignedNames, ['first message', 'Manual title'])
+  assert.equal(titles(harness.conn).at(-1), 'Manual title')
+})
+
+test('PiAcpSession: a rename aborts an in-flight title request', async () => {
+  let captured: AbortSignal | undefined
+  let release: ((title: string | null) => void) | undefined
+  const harness = createHarness({
+    generate: async request => {
+      captured = request.signal
+      return await new Promise<string | null>(resolve => {
+        release = resolve
+      })
+    }
+  })
+
+  await runTurn(harness, 'first message')
+  assert.ok(captured)
+  assert.equal(captured.aborted, false)
+
+  await harness.session.setSessionName('Manual title')
+  assert.equal(captured.aborted, true)
+
+  release?.('Late title')
+  await flush()
   assert.equal(titles(harness.conn).at(-1), 'Manual title')
 })
 
