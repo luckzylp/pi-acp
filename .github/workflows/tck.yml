@@ -1,0 +1,79 @@
+name: ACP conformance (TCK)
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # The TCK needs an agent that answers prompts. CI has no model credentials,
+      # so point the adapter at a deterministic RPC stand-in for pi.
+      - name: Configure fake pi
+        run: |
+          printf '#!/bin/sh\nexec node "%s/scripts/fake-pi.mjs" "$@"\n' "$GITHUB_WORKSPACE" > "$RUNNER_TEMP/fake-pi"
+          chmod +x "$RUNNER_TEMP/fake-pi"
+          {
+            echo "PI_ACP_PI_COMMAND=$RUNNER_TEMP/fake-pi"
+            echo "PI_CODING_AGENT_DIR=$RUNNER_TEMP/pi-agent"
+          } >> "$GITHUB_ENV"
+
+      - name: Run ACP TCK (v1)
+        run: |
+          uvx --from "git+https://github.com/agentclientprotocol/acp-tck@v0.5.0" acp-tck \
+            --agent-cwd "$GITHUB_WORKSPACE" \
+            --timeout 30 \
+            --test-timeout 60 \
+            --report-json "$RUNNER_TEMP/tck-v1.json" \
+            -- node "$GITHUB_WORKSPACE/dist/index.js"
+
+      - name: Check v1 conformance
+        if: always()
+        run: node scripts/check-tck-report.mjs "$RUNNER_TEMP/tck-v1.json" MANDATORY,CAPABILITY
+
+      # ACP v2 is a draft: gate on mandatory requirements only. Areas without an
+      # implementation in pi (background work, terminals, subagents, suggestions,
+      # replay cursors) are excluded so the job stays bounded; their rows are
+      # reported in the artifact.
+      - name: Run ACP TCK (v2 draft)
+        if: always()
+        run: |
+          uvx --from "git+https://github.com/agentclientprotocol/acp-tck@v0.5.0" acp-tck \
+            --protocol-version 2 \
+            --agent-cwd "$GITHUB_WORKSPACE" \
+            --timeout 30 \
+            --test-timeout 60 \
+            --report-json "$RUNNER_TEMP/tck-v2.json" \
+            -k 'not background and not subagent and not terminal and not suggestion and not replay and not cursor' \
+            -- node "$GITHUB_WORKSPACE/dist/index.js"
+
+      - name: Check v2 mandatory conformance
+        if: always()
+        run: node scripts/check-tck-report.mjs "$RUNNER_TEMP/tck-v2.json" MANDATORY
+
+      - name: Upload TCK reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acp-tck-reports
+          path: ${{ runner.temp }}/tck-v*.json
+          if-no-files-found: warn
