@@ -12,7 +12,11 @@ Expect some minor breaking changes.
 
 ## Features
 
-- Streams assistant output as ACP `agent_message_chunk`
+- Speaks ACP v1 and the draft v2 on the same stdio connection
+  - The router reads the first `initialize` and serves v1 or v2 from one process
+  - v2 reuses the v1 session core through a translation layer: `auth/login`/`auth/logout`, `configId` config options, `messageId` acceptance receipts, `state_update` running/idle transitions, `plan_update`, and v2 tool-call content (diffs as change sets)
+- Streams assistant output as ACP `agent_message_chunk` and reasoning as `agent_thought_chunk`
+  - Chunks of one assistant message share a `messageId`, so clients can start a new message when it changes
 - Maps pi tool execution to ACP `tool_call` / `tool_call_update`
   - Tool call locations are surfaced when available for ACP clients that support opening the referenced file/context
   - Relative file paths from pi are resolved against the session cwd before being emitted as ACP tool locations, which enables follow-along features in clients like Zed
@@ -21,6 +25,14 @@ Expect some minor breaking changes.
 - Session persistence
   - pi stores its own sessions in `~/.pi/agent/sessions/...`
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
+- Session lifecycle
+  - `session/load` replays history, `session/resume` reattaches without replaying it
+  - `session/fork` clones the active branch through pi's `clone` RPC and returns the new session id
+  - `session/close` stops the pi subprocess; a closed session then answers `-32002` until it is loaded or resumed again
+  - `session/list` and `session/delete` map to pi's session files
+- Plan updates
+  - A bundled `todo` tool lets the model publish a checklist; `pi-acp` translates its arguments into ACP `plan` updates instead of rendering a tool call
+  - Disable the tool with `PI_ACP_PLAN_TOOL=0`
 - Multi-workspace support (`sessionCapabilities.additionalDirectories`)
   - ACP clients can pass additional workspace roots on `session/new` / `session/load` (e.g. Zed multi-root workspaces)
   - `cwd` stays the primary working directory; the additional roots are communicated to pi via `--append-system-prompt`, since pi has no native multi-root workspace concept
@@ -40,6 +52,10 @@ Expect some minor breaking changes.
   - Titles follow the user's language and target 28 characters: the prompt asks for 2-6 words or the equivalent; the adapter strips `Title:` labels, markdown and leading filler ("Please", "Help me", "请", "帮我"), trims dangling connectors, and fits the result into a hard 36-character cap at a clause or space boundary — a title that cannot be fitted without cutting a word is rejected rather than returned as a fragment
   - An explicit rename always wins: `/name`, a title restored by `session/load`, or a name set by pi (TUI, extension) disables generation for that session and aborts an in-flight request
   - Disable it entirely with `PI_ACP_AUTO_TITLE=0` (the first-prompt name is kept)
+- MCP servers from the ACP client
+  - `mcpServers` passed to `session/new` / `session/load` (stdio and streamable HTTP) are registered with pi for that session through a generated extension, so pi connects them and exposes their tools as `mcp__<server>__<tool>`
+  - Requires a pi build that supports `registerMcpServer` (pi 1.6+); on older builds the servers are ignored with a message on pi's stderr
+  - Legacy SSE transports and ACP-proxied servers have no pi equivalent and are skipped; `session/new` reports both registered and skipped servers in `_meta.piAcp.mcp`
 - Skills are loaded by pi directly and are available in ACP sessions
 - (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated.
 - (Zed) Session history is supported in Zed starting with [`v0.225.0`](https://zed.dev/releases/preview/0.225.0). Session loading / history maps to pi's session files. Sessions can be resumed both in `pi` and in the ACP client.
@@ -126,14 +142,14 @@ Point your ACP client to the built `dist/index.js`:
 
 ### Environment variables
 
-- `PI_ACP_ENABLE_EMBEDDED_CONTEXT=true` advertises ACP `promptCapabilities.embeddedContext` support to the client.
-- Default: unset/any other value means `false`.
-- When disabled, compliant ACP clients should avoid sending embedded `resource` blocks. If they send them anyway, `pi-acp` still degrades gracefully by converting them into plain-text prompt context.
+- `PI_ACP_ENABLE_EMBEDDED_CONTEXT=false` stops advertising ACP `promptCapabilities.embeddedContext`.
+- Default: unset means `true`. Embedded `resource` blocks are converted to plain-text prompt context either way.
 
 - `PI_ACP_AUTO_TITLE=0` disables generated thread titles (`0`, `false`, `off`, `no` are all accepted).
 - Default: unset means enabled. Sessions are then titled once from the first prompt and the first turn's answer.
 
 - `PI_ACP_PI_COMMAND` overrides the `pi` executable. It is also used for the title request.
+- `PI_ACP_PLAN_TOOL=0` disables the bundled `todo` tool (`0`, `false`, `off`, `no` are accepted). It is enabled by default and feeds ACP `plan` updates.
 
 You can add the environment variable in the Zed settings with:
 
@@ -167,6 +183,20 @@ Loaded from:
 - `/autocompact on|off|toggle` – toggle automatic compaction
 - `/export` – export the current session to HTML in the session `cwd`
 - `/session` – show session stats (tokens/messages/cost/session file)
+- `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
+
+  ```
+  Adapter: pi-acp 0.1.0
+  ACP: v2
+  Model: smitai/deepseek-flash
+  Thinking: medium
+  Permission: auto (pi runs tools without asking)
+  Plan tool: on
+  Subagents: off (not supported)
+  Context: 26,624 / 1,000,000 tokens (3%)
+  Session: 01a23b0b-...
+  ```
+
 - `/name <name>` – set session display name
 - `/queue all|one-at-a-time` – set pi queue mode (unstable feature)
 - `/changelog` – print the installed pi changelog (best-effort)
@@ -212,12 +242,69 @@ Project layout:
 - `src/acp/*` – ACP server + translation layer
 - `src/pi-rpc/*` – pi subprocess wrapper (RPC protocol)
 
+### Install into Zed (replace the registry copy)
+
+Zed installs registry agents under its data directory, for example on Linux
+`~/.local/share/zed/external_agents/registry/npx/pi-acp`. To run a local build instead of
+the published package, install it in place:
+
+```bash
+npm run install:zed              # build + replace, keeps a timestamped backup
+npm run install:zed:dry          # show what would change
+npm run install:zed -- --target /custom/path
+npm run install:zed -- --no-backup --no-smoke
+```
+
+The script detects the registry layout and replaces the right directory:
+
+| Layout                | Directory that is replaced                                              |
+| --------------------- | ----------------------------------------------------------------------- |
+| `npm` (Zed's default) | `<target>/node_modules/pi-acp`, deps hoisted to `<target>/node_modules` |
+| `flat`                | `<target>` itself, with `node_modules` inside it                        |
+
+Default target per platform (override with `--target` or `PI_ACP_ZED_AGENT_DIR`):
+
+- Linux: `$XDG_DATA_HOME/zed/...` or `~/.local/share/zed/external_agents/registry/npx/pi-acp`
+- macOS: `~/Library/Application Support/Zed/external_agents/registry/npx/pi-acp`
+- Windows: `%LOCALAPPDATA%\Zed\external_agents\registry\npx\pi-acp`
+
+It copies the production dependency closure (no network), writes the package metadata plus a
+`pi-acp` launcher, and finishes with a smoke test that sends ACP `initialize` to the installed
+copy. The previous copy is renamed to `pi-acp.bak-<timestamp>`; the printed `rollback:` line
+restores it. Close Zed first on Windows, where a running agent locks `dist/`.
+
+Note: Zed's own `<target>/package.json` still pins the published version, so a registry
+reinstall from Zed will overwrite this copy.
+
+### ACP conformance (TCK)
+
+`pi-acp` is checked against the official [ACP Test Compatibility Kit](https://github.com/agentclientprotocol/acp-tck). CI runs it against `scripts/fake-pi.mjs`, a deterministic RPC stand-in for `pi`, so conformance does not need model credentials:
+
+```bash
+npm run build
+uvx --from "git+https://github.com/agentclientprotocol/acp-tck@v0.5.0" acp-tck \
+  --agent-cwd "$PWD" \
+  --agent-env "PI_ACP_PI_COMMAND=$PWD/scripts/fake-pi.sh" \
+  --agent-env "PI_CODING_AGENT_DIR=/tmp/pi-agent" \
+  --timeout 30 --test-timeout 60 \
+  --report-json /tmp/tck-report.json \
+  -- node "$PWD/dist/index.js"
+node scripts/check-tck-report.mjs /tmp/tck-report.json
+```
+
+The v1 suite currently reports 91 passed, 59 skipped (capability-gated) and a `conformant` verdict.
+
+For the draft v2 suite, add `--protocol-version 2`. v2 currently passes every MANDATORY requirement and the core lifecycle; the known gaps are history replay (`ACP-RESUME-206`/`214`), the cancelled-idle timing on `session/close` (`ACP-CLOSE-203`/`206`), prompting a forked session (`ACP-FORK-202`), and everything pi does not model (background work, terminals, subagents, prompt suggestions, replay cursors).
+
 ## Limitations
 
 - No ACP filesystem delegation (`fs/*`) and no ACP terminal delegation (`terminal/*`). pi reads/writes and executes locally.
-- MCP servers are accepted in ACP params and stored in session state, but not wired through to pi in this adapter. If you use [pi MCP adapter](https://github.com/nicobailon/pi-mcp-adapter) it will be available in the ACP client.
+- No per-tool permission prompts: pi runs tools without asking, so `session/request_permission` is only used for pi extension UI dialogs.
+- No subagent sessions, background tasks, or file-level rewind. `session/fork` clones a whole session; cursor-based forks are rejected.
+- `logout` is a no-op and `auth.logout` is not advertised: pi keeps credentials in its own config and the adapter will not delete them.
+- ACP v2 gaps: `session/resume` sends the current-state snapshot but never replays history (`replayFrom` cursors are rejected), and background work, terminals, subagents, prompt suggestions and `requires_action` states are not implemented.
+- MCP servers are bridged per session (see Features). Servers configured in `~/.pi/agent/mcp.json` or `.pi/mcp.json` are still loaded by pi itself, independent of the ACP client.
 - Additional workspace roots are not a hard filesystem boundary: pi can operate outside them. They are communicated to the model (workspace awareness), not enforced as a sandbox.
-- Assistant streaming is currently sent as `agent_message_chunk` (no separate thought stream).
 - Queue is implemented client-side and should work like pi's `one-at-a-time`
 - ~~ACP clients don't yet suport session history, but ACP sessions from `pi-acp` can be `/resume`d in pi directly~~
 

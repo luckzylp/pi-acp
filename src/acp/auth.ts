@@ -1,4 +1,4 @@
-import type { AuthMethod } from '@agentclientprotocol/sdk'
+import type { AuthMethod } from '@agentclientprotocol/sdk/unstable'
 
 export const PI_SETUP_METHOD_ID = 'pi_terminal_login'
 
@@ -10,18 +10,25 @@ export const PI_SETUP_METHOD_ID = 'pi_terminal_login'
  *  - `_meta["terminal-auth"]`: used by Zed to render the "Authenticate" banner + button.
  *  - `type/args/env`: registry-required shape.
  */
-export function getAuthMethods(opts?: { supportsTerminalAuthMeta?: boolean }): AuthMethod[] {
+export function getAuthMethods(opts?: {
+  supportsTerminalAuthMeta?: boolean
+  clientSupportsTerminalAuth?: boolean
+}): AuthMethod[] {
   const supportsTerminalAuthMeta = opts?.supportsTerminalAuthMeta ?? true
+  // ACP: only advertise `type: "terminal"` when the client says it can launch it.
+  const clientSupportsTerminalAuth = opts?.clientSupportsTerminalAuth ?? false
 
   const method: any = {
     id: PI_SETUP_METHOD_ID,
     name: 'Launch pi in the terminal',
-    description: 'Start pi in an interactive terminal to configure API keys or login',
+    description: 'Start pi in an interactive terminal to configure API keys or login'
+  }
 
+  if (clientSupportsTerminalAuth) {
     // Registry-required fields
-    type: 'terminal',
-    args: ['--terminal-login'],
-    env: {}
+    method.type = 'terminal'
+    method.args = ['--terminal-login']
+    method.env = {}
   }
 
   if (supportsTerminalAuthMeta) {

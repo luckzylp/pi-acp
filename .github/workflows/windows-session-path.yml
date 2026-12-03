@@ -1,4 +1,4 @@
-name: Windows session path regression
+name: Windows
 
 on:
   pull_request:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  session-path:
+  test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,4 +17,5 @@ jobs:
           node-version: '22.x'
       - run: npm ci
       - run: npm run typecheck
-      - run: node --import tsx --test test/unit/pi-rpc-session-path.test.ts test/unit/pi-command.test.ts
+      - run: npm test
+      - run: npm run build

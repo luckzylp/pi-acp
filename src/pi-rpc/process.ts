@@ -52,6 +52,7 @@ type PiRpcCommand =
   | { type: 'set_session_name'; id?: string; name: string }
   | { type: 'export_html'; id?: string; outputPath?: string }
   | { type: 'switch_session'; id?: string; sessionPath: string }
+  | { type: 'clone'; id?: string }
   // Messages
   | { type: 'get_messages'; id?: string }
   // Commands
@@ -111,6 +112,23 @@ type SpawnParams = {
    * `--append-system-prompt` since pi has no native multi-root workspace support.
    */
   additionalDirectories?: readonly string[]
+  /** Extra extension files to load with `--extension`, in order. */
+  extensionPaths?: readonly string[]
+  /** Extra environment variables for the pi process, merged over `process.env`. */
+  env?: Readonly<Record<string, string>>
+  /** Caller-owned temp directories that must live exactly as long as the pi process. */
+  cleanupDirs?: readonly string[]
+}
+
+/**
+ * Base argv for an RPC-mode pi process. Exported so the wiring can be tested
+ * without spawning a real subprocess.
+ */
+export function buildPiRpcArgs(params: Pick<SpawnParams, 'sessionPath' | 'extensionPaths'>): string[] {
+  const args = ['--mode', 'rpc', '--no-themes']
+  if (params.sessionPath) args.push('--session', params.sessionPath)
+  for (const extensionPath of params.extensionPaths ?? []) args.push('--extension', extensionPath)
+  return args
 }
 
 /**
@@ -183,8 +201,7 @@ export class PiRpcProcess {
     // - themes are irrelevant in rpc mode and can be noisy/slow to load.
     // Keep extensions + prompt templates enabled because ACP users may rely on them
     // (e.g. MCP extensions, prompt templates for workflows).
-    const args = ['--mode', 'rpc', '--no-themes']
-    if (params.sessionPath) args.push('--session', params.sessionPath)
+    const args = buildPiRpcArgs(params)
 
     // Workspace roots go through `--append-system-prompt`, which pi resolves from a
     // file when the argument is an existing path. Using a temp file (instead of inline
@@ -198,14 +215,17 @@ export class PiRpcProcess {
       args.push('--append-system-prompt', promptFile)
     }
 
-    const removeWorkspaceRootsDir = () => {
-      if (!workspaceRootsDir) return
-      try {
-        rmSync(workspaceRootsDir, { recursive: true, force: true })
-      } catch {
-        // best effort; the file lives in the OS temp dir
+    const tempDirs = [...(params.cleanupDirs ?? [])]
+    if (workspaceRootsDir) tempDirs.push(workspaceRootsDir)
+
+    const removeTempDirs = () => {
+      for (const dir of tempDirs.splice(0)) {
+        try {
+          rmSync(dir, { recursive: true, force: true })
+        } catch {
+          // best effort; the files live in the OS temp dir
+        }
       }
-      workspaceRootsDir = null
     }
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
@@ -213,13 +233,13 @@ export class PiRpcProcess {
     const child = start(cmd, args, {
       cwd: params.cwd,
       stdio: 'pipe',
-      env: process.env
+      env: params.env ? { ...process.env, ...params.env } : process.env
     }) as ChildProcessWithoutNullStreams
 
-    // Remove the temp file when the subprocess goes away; pi may re-read it on
-    // resource reloads, so it must live exactly as long as the process.
-    child.on('exit', removeWorkspaceRootsDir)
-    child.on('error', removeWorkspaceRootsDir)
+    // Remove temp files when the subprocess goes away; pi may re-read them on
+    // resource reloads, so they must live exactly as long as the process.
+    child.on('exit', removeTempDirs)
+    child.on('error', removeTempDirs)
 
     // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
     // deterministic error instead of later EPIPE/internal-error noise.
@@ -242,7 +262,7 @@ export class PiRpcProcess {
         child.once('error', onError)
       })
     } catch (e: any) {
-      removeWorkspaceRootsDir()
+      removeTempDirs()
       const code = typeof e?.code === 'string' ? e.code : undefined
       if (code === 'ENOENT') {
         throw new PiRpcSpawnError(
@@ -399,6 +419,13 @@ export class PiRpcProcess {
   async switchSession(sessionPath: string): Promise<void> {
     const res = await this.request({ type: 'switch_session', sessionPath })
     if (!res.success) throw new Error(`pi switch_session failed: ${res.error ?? JSON.stringify(res.data)}`)
+  }
+
+  /** Duplicate the active branch into a new session (pi `clone`). */
+  async clone(): Promise<unknown> {
+    const res = await this.request({ type: 'clone' })
+    if (!res.success) throw new Error(`pi clone failed: ${res.error ?? JSON.stringify(res.data)}`)
+    return res.data
   }
 
   async getMessages(): Promise<unknown> {

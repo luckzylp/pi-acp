@@ -7,6 +7,10 @@ import { PiAcpAgent } from '../../src/acp/agent.js'
 import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
 
+// These tests assert the exact spawn params; keep the bundled plan extension out
+// of the way so restore stays the only variable under test.
+process.env.PI_ACP_PLAN_TOOL = '0'
+
 class FakeSessions {
   restoredSession: any = null
 

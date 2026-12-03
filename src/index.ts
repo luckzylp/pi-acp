@@ -1,6 +1,9 @@
-import { AgentSideConnection, ndJsonStream } from '@agentclientprotocol/sdk'
-import { PiAcpAgent } from './acp/agent.js'
+import { ndJsonStream } from '@agentclientprotocol/sdk/unstable'
+import { agentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import { createV1AgentApp } from './acp/v1-app.js'
+import { createV2AgentApp } from './acp/v2/app.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
+
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {
   const { spawnSync } = await import('node:child_process')
@@ -21,7 +24,7 @@ if (process.argv.includes('--terminal-login')) {
   process.exit(typeof res.status === 'number' ? res.status : 1)
 }
 
-const input = new WritableStream<Uint8Array>({
+const writable = new WritableStream<Uint8Array>({
   write(chunk) {
     return new Promise<void>(resolve => {
       if ((process.stdout as any).destroyed || !process.stdout.writable) return resolve()
@@ -39,7 +42,7 @@ const input = new WritableStream<Uint8Array>({
   }
 })
 
-const output = new ReadableStream<Uint8Array>({
+const readable = new ReadableStream<Uint8Array>({
   start(controller) {
     process.stdin.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)))
     process.stdin.on('end', () => controller.close())
@@ -47,14 +50,20 @@ const output = new ReadableStream<Uint8Array>({
   }
 })
 
-const stream = ndJsonStream(input, output)
+const stream = ndJsonStream(writable, readable)
 
-const agent = new AgentSideConnection(conn => new PiAcpAgent(conn), stream)
+const v1 = createV1AgentApp()
+const v2 = createV2AgentApp()
+
+// Serve both protocol versions on one stdio connection: the router reads the
+// first `initialize` and dispatches to the matching implementation.
+const router = agentProtocolRouter().withV1(v1.app).withV2(v2.app)
+router.connect(stream)
 
 function shutdown() {
   try {
-    // Best-effort: dispose session subprocesses when the client disconnects.
-    ;(agent as any)?.agent?.dispose?.()
+    v1.getAgent()?.dispose()
+    v2.getAgent()?.dispose()
   } catch {
     // ignore
   }

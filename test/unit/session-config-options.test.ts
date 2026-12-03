@@ -60,7 +60,6 @@ test('PiAcpAgent: newSession returns configOptions for model and thinking select
 
     const result = await agent.newSession({ cwd: process.cwd(), mcpServers: [] } as any)
 
-    assert.equal(result.models?.currentModelId, 'test/beta')
     assert.equal(result.modes?.currentModeId, 'high')
     assert.deepEqual(result.configOptions, [
       {

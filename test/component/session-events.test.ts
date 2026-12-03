@@ -6,6 +6,11 @@ import { join } from 'node:path'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
+function withoutMessageId(update: any): any {
+  const { messageId: _messageId, ...rest } = update
+  return rest
+}
+
 test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -28,7 +33,9 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
-  assert.deepEqual(conn.updates[0]!.update, {
+  const textUpdate = conn.updates[0]!.update as any
+  assert.equal(typeof textUpdate.messageId, 'string')
+  assert.deepEqual(withoutMessageId(textUpdate), {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: 'hi' }
   })
@@ -56,7 +63,9 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.sessionId, 's1')
-  assert.deepEqual(conn.updates[0]!.update, {
+  const thoughtUpdate = conn.updates[0]!.update as any
+  assert.equal(typeof thoughtUpdate.messageId, 'string')
+  assert.deepEqual(withoutMessageId(thoughtUpdate), {
     sessionUpdate: 'agent_thought_chunk',
     content: { type: 'text', text: 'thinking...' }
   })
@@ -143,7 +152,7 @@ test('PiAcpSession: emits tool locations from pi path args', async () => {
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: `${process.cwd()}/src/acp/session.ts` }])
+  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: join(process.cwd(), 'src/acp/session.ts') }])
 })
 
 test('PiAcpSession: handles extension select via ACP permission request', async () => {
@@ -464,7 +473,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   await new Promise(r => setTimeout(r, 0))
 
   assert.deepEqual(
-    conn.updates.map(u => u.update),
+    conn.updates.map(u => withoutMessageId(u.update)),
     [
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'before ' } },
       {
@@ -472,7 +481,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
         content: { type: 'text', text: 'Retrying (attempt 1/2, waiting 2s)...' }
       },
       { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after' } }
-    ]
+    ].map(withoutMessageId)
   )
 })
 

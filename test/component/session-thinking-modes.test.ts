@@ -18,5 +18,8 @@ test('PiAcpAgent: setSessionMode maps to pi setThinkingLevel + emits current_mod
   // So we unit-test the mapping via a minimal fake session manager would require refactor.
   // For now we just assert the method exists and rejects unknown session IDs.
 
-  await assert.rejects(() => agent.setSessionMode({ sessionId: 'nope', modeId: 'invalid' } as any), /invalid params/i)
+  await assert.rejects(
+    () => agent.setSessionMode({ sessionId: 'nope', modeId: 'invalid' } as any),
+    /Resource not found|not found/i
+  )
 })

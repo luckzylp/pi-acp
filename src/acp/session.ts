@@ -1,14 +1,15 @@
 import type {
-  AgentSideConnection,
   ContentBlock,
   McpServer,
   PermissionOption,
+  RequestPermissionResponse,
   SessionUpdate,
   ToolCallContent,
   ToolCallLocation,
   ToolKind
-} from '@agentclientprotocol/sdk'
-import { RequestError } from '@agentclientprotocol/sdk'
+} from '@agentclientprotocol/sdk/unstable'
+import { RequestError } from '@agentclientprotocol/sdk/unstable'
+import type { AcpClientConnection } from './connection.js'
 import { readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
@@ -18,6 +19,10 @@ import {
   type PiRpcEvent,
   type PiSessionStats
 } from '../pi-rpc/process.js'
+import { MCP_CONFIG_ENV, type McpBridge } from './mcp-bridge.js'
+import type { PlanBridge } from './plan-bridge.js'
+import { buildExtensionSpawnParams } from './extension-spawn.js'
+import { planFromTodoArgs } from './translate/plan.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { SessionStore } from './session-store.js'
 import { expandSlashCommand, type FileSlashCommand } from './slash-commands.js'
@@ -43,11 +48,17 @@ import { toolResultToText } from './translate/pi-tools.js'
 type SessionCreateParams = {
   cwd: string
   mcpServers: McpServer[]
-  conn: AgentSideConnection
+  conn: AcpClientConnection
   fileCommands?: import('./slash-commands.js').FileSlashCommand[]
   piCommand?: string
   /** ACP additionalDirectories: extra workspace roots beyond cwd (absolute paths). */
   additionalDirectories?: string[]
+  /** Protocol version the session is served over. */
+  protocolVersion?: number
+  /** ACP mcpServers translated into a pi extension; owned by the caller. */
+  mcpBridge?: McpBridge | null
+  /** Bundled todo tool that feeds ACP plan updates; owned by the caller. */
+  planBridge?: PlanBridge | null
 }
 
 export type StopReason = 'end_turn' | 'cancelled' | 'error'
@@ -66,7 +77,7 @@ type QueuedTurn = {
   reject: (err: unknown) => void
 }
 
-type PermissionResponse = Awaited<ReturnType<AgentSideConnection['requestPermission']>>
+type PermissionResponse = RequestPermissionResponse
 
 const CONFIRM_PERMISSION_OPTIONS: PermissionOption[] = [
   { optionId: 'yes', name: 'Yes', kind: 'allow_once' },
@@ -236,7 +247,8 @@ export class SessionManager {
       proc = await PiRpcProcess.spawn({
         cwd: params.cwd,
         piCommand: params.piCommand,
-        additionalDirectories: params.additionalDirectories
+        additionalDirectories: params.additionalDirectories,
+        ...buildExtensionSpawnParams(params.mcpBridge, params.planBridge)
       })
     } catch (e) {
       if (e instanceof PiRpcSpawnError) {
@@ -269,7 +281,8 @@ export class SessionManager {
       autoTitle: true,
       generateTitle: isTitleGenerationEnabled(),
       piCommand: params.piCommand,
-      additionalDirectories: params.additionalDirectories ?? []
+      additionalDirectories: params.additionalDirectories ?? [],
+      protocolVersion: params.protocolVersion ?? 1
     })
 
     this.sessions.set(sessionId, session)
@@ -337,8 +350,9 @@ export class PiAcpSession {
   private turnAssistantText = ''
 
   readonly proc: PiRpcProcess
-  private readonly conn: AgentSideConnection
+  private readonly conn: AcpClientConnection
   private readonly fileCommands: FileSlashCommand[]
+  private readonly protocolVersion: number
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -351,6 +365,14 @@ export class PiAcpSession {
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
   // and clients may hide progress if we ever downgrade back to `pending`.
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
+
+  // Tool calls from the plan bridge are rendered as ACP `plan` updates, not as tool calls.
+  private readonly planToolCallIds = new Set<string>()
+
+  // Stable id for the assistant message currently streaming. ACP clients use a
+  // change in `messageId` to know a new message started.
+  private currentMessageId: string | null = null
+  private lastAssistantMessageId: string | null = null
 
   // pi can emit multiple `turn_end` and `agent_end` events for a single user prompt
   // when retry, compaction, or queued continuations run. The session-level prompt
@@ -375,7 +397,7 @@ export class PiAcpSession {
     cwd: string
     mcpServers: McpServer[]
     proc: PiRpcProcess
-    conn: AgentSideConnection
+    conn: AcpClientConnection
     fileCommands?: FileSlashCommand[]
     autoTitle?: boolean
     /** Generate a conversation title when a turn ends (default: on). */
@@ -385,6 +407,8 @@ export class PiAcpSession {
     /** Test seam; production uses the out-of-band pi request. */
     titleGenerator?: SessionTitleGenerator
     additionalDirectories?: string[]
+    /** ACP protocol version this session is served over (2 adds state updates). */
+    protocolVersion?: number
   }) {
     this.sessionId = opts.sessionId
     this.cwd = opts.cwd
@@ -396,6 +420,7 @@ export class PiAcpSession {
     this.initialTitlePending = opts.autoTitle ?? false
     this.piCommand = opts.piCommand
     this.titleGenerator = (opts.generateTitle ?? true) ? (opts.titleGenerator ?? generateSessionTitle) : null
+    this.protocolVersion = opts.protocolVersion ?? 1
 
     this.proc.onEvent(ev => this.handlePiEvent(ev))
   }
@@ -499,6 +524,19 @@ export class PiAcpSession {
       })
       await this.flushEmits()
     }
+  }
+
+  /** Cancel in-flight work and give the turn a moment to settle before teardown. */
+  async cancelForClose(): Promise<void> {
+    if (!this.pendingTurn) return
+    await this.cancel().catch(() => {})
+    // Wait for the turn to actually settle so the cancelled idle is sent before
+    // the close response, then flush whatever the settle produced.
+    const deadline = Date.now() + 500
+    while (this.pendingTurn && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    await this.flushEmits()
   }
 
   async cancel(): Promise<void> {
@@ -663,7 +701,30 @@ export class PiAcpSession {
     }
   }
 
+  private ensureMessageId(): string {
+    if (!this.currentMessageId) {
+      this.currentMessageId = crypto.randomUUID()
+      this.lastAssistantMessageId = this.currentMessageId
+    }
+    return this.currentMessageId
+  }
+
+  private emitState(state: 'running' | 'idle', stopReason?: StopReason): void {
+    if (this.protocolVersion !== 2) return
+    this.emit({
+      sessionUpdate: 'state_update',
+      state,
+      ...(stopReason ? { stopReason } : {})
+    } as unknown as SessionUpdate)
+  }
+
+  /** Id of the most recent assistant message, for ACP v2 prompt responses. */
+  get lastMessageId(): string | null {
+    return this.lastAssistantMessageId
+  }
+
   private emit(update: SessionUpdate): void {
+    if (this.disposed) return
     // Serialize update delivery.
     this.lastEmit = this.lastEmit
       .then(() =>
@@ -714,6 +775,10 @@ export class PiAcpSession {
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
     const hadTurn = this.pendingTurn !== null
+    if (hadTurn) {
+      this.emitState('idle', reason)
+      await this.flushEmits()
+    }
     this.pendingTurn?.resolve(reason)
     this.pendingTurn = null
     this.inAgentLoop = false
@@ -793,6 +858,7 @@ export class PiAcpSession {
 
   private startTurn(t: QueuedTurn): void {
     this.cancelRequested = false
+    this.emitState('running')
     this.inAgentLoop = false
 
     if (this.firstPromptText === null) this.firstPromptText = t.message.slice(0, TITLE_SOURCE_MAX_CHARS)
@@ -865,6 +931,7 @@ export class PiAcpSession {
           this.turnAssistantText = (this.turnAssistantText + ame.delta).slice(-TITLE_SOURCE_MAX_CHARS)
           this.emit({
             sessionUpdate: 'agent_message_chunk',
+            messageId: this.ensureMessageId(),
             content: { type: 'text', text: ame.delta } satisfies ContentBlock
           })
           break
@@ -873,6 +940,7 @@ export class PiAcpSession {
         if (ame?.type === 'thinking_delta' && typeof ame.delta === 'string') {
           this.emit({
             sessionUpdate: 'agent_thought_chunk',
+            messageId: this.ensureMessageId(),
             content: { type: 'text', text: ame.delta } satisfies ContentBlock
           })
           break
@@ -952,6 +1020,7 @@ export class PiAcpSession {
       }
 
       case 'message_end': {
+        this.currentMessageId = null
         const message = (ev as any).message
         if (message?.role !== 'custom' || message?.display === false) break
 
@@ -973,10 +1042,19 @@ export class PiAcpSession {
       }
 
       case 'tool_execution_start': {
+        this.currentMessageId = null
         const toolCallId = String((ev as any).toolCallId ?? crypto.randomUUID())
         const toolName = String((ev as any).toolName ?? 'tool')
         const args = (ev as any).args
         let line: number | undefined
+
+        if (toolName === 'todo') {
+          const planUpdate = planFromTodoArgs(args)
+          if (planUpdate) this.emit(planUpdate)
+          this.planToolCallIds.add(toolCallId)
+          this.currentToolCalls.set(toolCallId, 'in_progress')
+          break
+        }
 
         if (isBashTool(toolName)) {
           const locations = toToolCallLocations(args, this.cwd)
@@ -1077,6 +1155,10 @@ export class PiAcpSession {
 
         const result = (ev as any).result
         const isError = Boolean((ev as any).isError)
+        if (this.planToolCallIds.delete(toolCallId)) {
+          this.cleanupToolCall(toolCallId)
+          break
+        }
         if (this.bashToolCallIds.has(toolCallId)) {
           this.emitBashOutputUpdate({
             toolCallId,

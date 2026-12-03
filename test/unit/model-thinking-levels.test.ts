@@ -70,7 +70,9 @@ function assertUpdates(conn: FakeAgentSideConnection, level: string, levels: str
 }
 
 for (const legacy of [false, true]) {
-  for (const requested of ['max', 'xhigh', 'ordinary', ' mean ', ' ']) {
+  // ACP set_mode rejects ids the agent did not advertise; config options stay permissive.
+  const requestedLevels = legacy ? ['max', 'high', 'low'] : ['max', 'xhigh', 'ordinary', ' mean ', ' ']
+  for (const requested of requestedLevels) {
     test(`${legacy ? 'legacy' : 'config'} reasoning setter reports actual max for ${requested}`, async () => {
       const { agent, conn, calls } = fixture()
       if (legacy) await agent.setSessionMode({ sessionId: 's1', modeId: requested })

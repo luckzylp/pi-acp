@@ -1,18 +1,25 @@
 import {
   RequestError,
-  type Agent as ACPAgent,
-  type AgentSideConnection,
   type AuthenticateRequest,
+  type AuthenticateResponse,
   type CancelNotification,
+  type CloseSessionRequest,
+  type CloseSessionResponse,
+  type ForkSessionRequest,
+  type ForkSessionResponse,
   type InitializeRequest,
   type InitializeResponse,
   type ListSessionsRequest,
   type ListSessionsResponse,
   type LoadSessionRequest,
   type LoadSessionResponse,
+  type LogoutRequest,
+  type LogoutResponse,
   type NewSessionRequest,
   type PromptRequest,
   type PromptResponse,
+  type ResumeSessionRequest,
+  type ResumeSessionResponse,
   type SessionConfigOption,
   type SessionInfo,
   type SetSessionConfigOptionRequest,
@@ -22,10 +29,15 @@ import {
   type StopReason,
   type DeleteSessionRequest,
   type DeleteSessionResponse
-} from '@agentclientprotocol/sdk'
+} from '@agentclientprotocol/sdk/unstable'
+import type { AcpClientConnection } from './connection.js'
 import { getAuthMethods } from './auth.js'
 import { SessionManager, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
+import { createMcpBridge, disposeMcpBridge } from './mcp-bridge.js'
+import { createPlanBridge, disposePlanBridge, isPlanToolEnabled } from './plan-bridge.js'
+import { buildExtensionSpawnParams } from './extension-spawn.js'
+import { planPiMcpServers } from './mcp.js'
 import { PiRpcProcess } from '../pi-rpc/process.js'
 import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
 import { normalizePiAssistantText, normalizePiMessageText } from './translate/pi-messages.js'
@@ -47,7 +59,7 @@ import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
-import type { AvailableCommand } from '@agentclientprotocol/sdk'
+import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { normalizeAdditionalDirectories } from './workspace-roots.js'
@@ -59,6 +71,19 @@ type AdvertisedModel = {
 }
 
 const MODEL_CONFIG_ID = 'model'
+
+/** Commands handled inside `prompt()` without starting a pi turn. */
+const BUILTIN_COMMAND_NAMES = new Set([
+  'compact',
+  'autocompact',
+  'export',
+  'session',
+  'status',
+  'name',
+  'steering',
+  'follow-up',
+  'changelog'
+])
 const THOUGHT_LEVEL_CONFIG_ID = 'thought_level'
 
 function builtinAvailableCommands(): AvailableCommand[] {
@@ -82,6 +107,10 @@ function builtinAvailableCommands(): AvailableCommand[] {
       description: 'Show session stats (messages, tokens, cost, session file)'
     },
     {
+      name: 'status',
+      description: 'Show ACP adapter, protocol, model, thinking and context info'
+    },
+    {
       name: 'name',
       description: 'Set session display name',
       input: { hint: '<name>' }
@@ -103,6 +132,65 @@ function builtinAvailableCommands(): AvailableCommand[] {
   ]
 }
 
+function formatTokenCount(value: number): string {
+  return value.toLocaleString('en-US')
+}
+
+/**
+ * Body of the `/status` command: the adapter's own view of the session, without
+ * a model round trip. Fields pi does not model are reported as such rather than
+ * invented, so the output stays truthful.
+ */
+async function buildAcpInfoText(opts: {
+  version: string
+  protocolVersion: number
+  session: PiAcpSession
+}): Promise<string> {
+  const lines = [`Adapter: pi-acp ${opts.version}`, `ACP: v${opts.protocolVersion}`]
+
+  let state: any = null
+  try {
+    state = await opts.session.proc.getState()
+  } catch {
+    // Fall through: the fields below degrade to unknown.
+  }
+
+  const model = state?.model
+  if (typeof model?.provider === 'string' && typeof model?.id === 'string') {
+    lines.push(`Model: ${model.provider}/${model.id}`)
+  } else if (typeof model?.id === 'string') {
+    lines.push(`Model: ${model.id}`)
+  } else {
+    lines.push('Model: unknown')
+  }
+
+  lines.push(`Thinking: ${typeof state?.thinkingLevel === 'string' ? state.thinkingLevel : 'unknown'}`)
+  lines.push('Permission: auto (pi runs tools without asking)')
+  lines.push(`Plan tool: ${isPlanToolEnabled() ? 'on' : 'off'}`)
+  lines.push('Subagents: off (not supported)')
+
+  let used: number | null = null
+  let size: number | null = null
+  try {
+    const stats: any = await opts.session.proc.getSessionStats()
+    if (typeof stats?.contextUsage?.used === 'number') used = stats.contextUsage.used
+    if (typeof stats?.contextUsage?.size === 'number') size = stats.contextUsage.size
+  } catch {
+    // Context usage is auxiliary.
+  }
+
+  if (used !== null && size !== null && size > 0) {
+    const percent = Math.round((used / size) * 100)
+    lines.push(`Context: ${formatTokenCount(used)} / ${formatTokenCount(size)} tokens (${percent}%)`)
+  } else {
+    lines.push('Context: unknown')
+  }
+
+  lines.push(`Session: ${opts.session.sessionId}`)
+
+  return lines.join('\n')
+}
+
 function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
   // Preserve order, de-dupe by name (first wins).
   const out: AvailableCommand[] = []
@@ -120,10 +208,15 @@ import { fileURLToPath } from 'node:url'
 
 const pkg = readNearestPackageJson(import.meta.url)
 
-export class PiAcpAgent implements ACPAgent {
-  private readonly conn: AgentSideConnection
+export class PiAcpAgent {
+  private readonly conn: AcpClientConnection
+  private readonly protocolVersion: number
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
+
+  // Sessions closed by this connection stay closed: prompting one must return
+  // -32002 until the client explicitly loads/resumes it again.
+  private readonly closedSessions = new Set<string>()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
 
   dispose(): void {
@@ -133,9 +226,9 @@ export class PiAcpAgent implements ACPAgent {
   // Remember recent session cwd and use it as the default filter.
   private lastSessionCwd: string | null = null
 
-  constructor(conn: AgentSideConnection, _config?: unknown) {
+  constructor(conn: AcpClientConnection, config?: { protocolVersion?: number }) {
+    this.protocolVersion = config?.protocolVersion ?? 1
     this.conn = conn
-    void _config
   }
 
   private cleanupFailedNewSession(sessionId: string, state?: any | null): void {
@@ -182,6 +275,10 @@ export class PiAcpAgent implements ACPAgent {
     sessionId: string,
     opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers']; additionalDirectories?: string[] }
   ): Promise<PiAcpSession> {
+    if (this.closedSessions.has(sessionId)) {
+      throw RequestError.sessionNotFound(sessionId)
+    }
+
     const existing = this.sessions.maybeGet(sessionId)
     if (existing) return existing
 
@@ -191,20 +288,25 @@ export class PiAcpAgent implements ACPAgent {
     const restorePromise = (async () => {
       const stored = this.findStoredSession(sessionId)
       if (!stored) {
-        throw RequestError.invalidParams(`Unknown sessionId: ${sessionId}`)
+        throw RequestError.sessionNotFound(sessionId)
       }
 
       const cwd = opts?.cwd ?? stored.cwd
 
       let proc: PiRpcProcess
+      const mcpBridge = createMcpBridge(planPiMcpServers(opts?.mcpServers).servers)
+      const planBridge = createPlanBridge()
       try {
         proc = await PiRpcProcess.spawn({
           cwd,
           sessionPath: stored.sessionFile,
           piCommand: process.env.PI_ACP_PI_COMMAND,
-          additionalDirectories: opts?.additionalDirectories
+          additionalDirectories: opts?.additionalDirectories,
+          ...buildExtensionSpawnParams(mcpBridge, planBridge)
         })
       } catch (e: any) {
+        disposeMcpBridge(mcpBridge)
+        disposePlanBridge(planBridge)
         if (e?.name === 'PiRpcSpawnError') {
           throw RequestError.internalError({ code: e?.code }, String(e?.message ?? e))
         }
@@ -218,7 +320,8 @@ export class PiAcpAgent implements ACPAgent {
         conn: this.conn,
         proc,
         fileCommands,
-        additionalDirectories: opts?.additionalDirectories
+        additionalDirectories: opts?.additionalDirectories,
+        protocolVersion: this.protocolVersion
       })
 
       this.lastSessionCwd = cwd
@@ -251,25 +354,32 @@ export class PiAcpAgent implements ACPAgent {
         title: 'pi ACP adapter',
         version: pkg.version ?? '0.0.0'
       },
-      // Zed currently uses ClientCapabilities._meta["terminal-auth"] to decide whether to show
-      // the "Authenticate" banner/button. If not supported, we still return the method for the registry.
+      // Zed uses ClientCapabilities._meta["terminal-auth"] for its "Authenticate"
+      // banner; `type: "terminal"` is only advertised to clients that can launch it.
       authMethods: getAuthMethods({
-        supportsTerminalAuthMeta: (params as any)?.clientCapabilities?._meta?.['terminal-auth'] === true
+        supportsTerminalAuthMeta: (params as any)?.clientCapabilities?._meta?.['terminal-auth'] === true,
+        clientSupportsTerminalAuth: (params as any)?.clientCapabilities?.auth?.terminal === true
       }),
       agentCapabilities: {
         loadSession: true,
-        mcpCapabilities: { http: false, sse: false },
+        mcpCapabilities: { http: true, sse: false },
         promptCapabilities: {
           image: true,
           audio: false,
-          embeddedContext: process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT === 'true'
+          // Resource blocks are converted to prompt text, so this is safe to
+          // advertise; set PI_ACP_ENABLE_EMBEDDED_CONTEXT=false to opt out.
+          embeddedContext: process.env.PI_ACP_ENABLE_EMBEDDED_CONTEXT !== 'false'
         },
         sessionCapabilities: {
           // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
           // Enables a native session picker in clients that support it.
           list: {},
           delete: {},
-          additionalDirectories: {}
+          additionalDirectories: {},
+          // Whole-session fork (pi `clone`); cursor-based forks are rejected.
+          fork: {},
+          resume: {},
+          close: {}
         }
       }
     }
@@ -287,15 +397,30 @@ export class PiAcpAgent implements ACPAgent {
     const fileCommands = loadSlashCommands(params.cwd)
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
 
-    // Pi doesn't support mcpServers, but we accept and store.
-    const session = await this.sessions.create({
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      conn: this.conn,
-      fileCommands,
-      piCommand: process.env.PI_ACP_PI_COMMAND,
-      additionalDirectories
-    })
+    // ACP mcpServers reach pi through a generated extension (pi has no CLI flag
+    // for MCP servers). The bridge lives exactly as long as the pi process.
+    const mcpPlan = planPiMcpServers(params.mcpServers)
+    const mcpBridge = createMcpBridge(mcpPlan.servers)
+    const planBridge = createPlanBridge()
+
+    let session: PiAcpSession
+    try {
+      session = await this.sessions.create({
+        cwd: params.cwd,
+        mcpServers: params.mcpServers,
+        conn: this.conn,
+        fileCommands,
+        piCommand: process.env.PI_ACP_PI_COMMAND,
+        additionalDirectories,
+        mcpBridge,
+        planBridge,
+        protocolVersion: this.protocolVersion
+      })
+    } catch (err) {
+      disposeMcpBridge(mcpBridge)
+      disposePlanBridge(planBridge)
+      throw err
+    }
 
     // Fetch state + models once (parallel) to reduce startup latency.
     let state: any = null
@@ -370,35 +495,46 @@ export class PiAcpAgent implements ACPAgent {
 
     // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
     // the "New version available" notice (if any) since it's high-signal and actionable.
-    const preludeText = quietStartup
-      ? updateNotice
-        ? updateNotice + '\n'
-        : ''
-      : buildStartupInfo({
-          cwd: params.cwd,
-          fileCommands,
-          updateNotice,
-          additionalDirectories
-        })
+    // ACP v2 treats content outside a prompt turn as a violation, so the startup
+    // banner is a v1-only affordance.
+    const preludeText =
+      this.protocolVersion === 2
+        ? ''
+        : quietStartup
+          ? updateNotice
+            ? updateNotice + '\n'
+            : ''
+          : buildStartupInfo({
+              cwd: params.cwd,
+              fileCommands,
+              updateNotice,
+              additionalDirectories
+            })
 
-    if (preludeText)
-      session.setStartupInfo(preludeText)
+    if (preludeText) session.setStartupInfo(preludeText)
 
-      // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
-      // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
-      // It does NOT affect other client windows because they run in separate agent processes.
-      //
-      // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    // Policy: within a single ACP connection (one client window), keep only one live pi subprocess.
+    // This avoids leaking subprocesses when clients start new sessions but don't explicitly close old ones.
+    // It does NOT affect other client windows because they run in separate agent processes.
+    //
+    // (Tests sometimes stub out `this.sessions`, so guard the call.)
+    if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
 
     const response = {
       sessionId: session.sessionId,
       configOptions,
-      models,
       modes,
       _meta: {
         piAcp: {
-          startupInfo: preludeText || null
+          startupInfo: preludeText || null,
+          ...(mcpPlan.servers.length || mcpPlan.skipped.length
+            ? {
+                mcp: {
+                  registered: mcpPlan.servers.map(server => server.name),
+                  skipped: mcpPlan.skipped
+                }
+              }
+            : {})
         }
       }
     }
@@ -452,6 +588,17 @@ export class PiAcpAgent implements ACPAgent {
     // Terminal Auth is handled out-of-band by re-launching the binary with `--terminal-login`.
     // If the client calls `authenticate` anyway, we can no-op successfully.
     return
+  }
+
+  /** True when a prompt is handled by the adapter itself (no pi turn, no model call). */
+  isBuiltinCommand(message: string): boolean {
+    const trimmed = message.trimStart()
+    if (!trimmed.startsWith('/')) return false
+
+    const text = trimmed.trim()
+    const space = text.indexOf(' ')
+    const cmd = space === -1 ? text.slice(1) : text.slice(1, space)
+    return BUILTIN_COMMAND_NAMES.has(cmd)
   }
 
   async prompt(params: PromptRequest): Promise<PromptResponse> {
@@ -518,6 +665,24 @@ export class PiAcpAgent implements ACPAgent {
 
         // Fallback if stats shape changes.
         const text = lines.length ? lines.join('\n') : `Session stats:\n${JSON.stringify(stats, null, 2)}`
+
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text }
+          }
+        })
+
+        return { stopReason: 'end_turn' }
+      }
+
+      if (cmd === 'status') {
+        const text = await buildAcpInfoText({
+          version: pkg.version ?? '0.0.0',
+          protocolVersion: this.protocolVersion,
+          session
+        })
 
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
@@ -934,6 +1099,10 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
+    if (typeof params.cwd === 'string' && !isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+    }
+
     // ACP: filter by cwd if provided.
     // Zed currently sends `{}` (no cwd), so we default to the last session cwd to
     // emulate pi's `/resume` picker (project-scoped).
@@ -942,10 +1111,15 @@ export class PiAcpAgent implements ACPAgent {
     const effectiveCwd = (params as any).cwd ?? this.lastSessionCwd
     const filtered = effectiveCwd ? all.filter(s => s.cwd === effectiveCwd) : all
 
-    // Cursor-based pagination (opaque cursor). For MVP, we use a simple numeric offset.
-    // If cursor is invalid, treat as 0.
-    const offset = params.cursor ? Number.parseInt(params.cursor, 10) : 0
-    const start = Number.isFinite(offset) && offset > 0 ? offset : 0
+    // Cursor-based pagination: the cursor is the numeric offset of the next page.
+    // A cursor we never issued must be rejected rather than silently restarting.
+    let start = 0
+    if (params.cursor !== undefined && params.cursor !== null) {
+      if (!/^[0-9]+$/u.test(params.cursor)) {
+        throw RequestError.invalidParams(`Unknown cursor: ${params.cursor}`)
+      }
+      start = Number.parseInt(params.cursor, 10)
+    }
 
     const PAGE_SIZE = 50
     const page = filtered.slice(start, start + PAGE_SIZE)
@@ -976,11 +1150,12 @@ export class PiAcpAgent implements ACPAgent {
 
     const stored = this.findStoredSession(params.sessionId)
     if (!stored) {
-      throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
+      throw RequestError.sessionNotFound(params.sessionId)
     }
 
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd)
+    this.closedSessions.delete(params.sessionId)
     const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
@@ -999,7 +1174,7 @@ export class PiAcpAgent implements ACPAgent {
 
     // Policy: within a single ACP connection (one Zed window), keep only one live pi subprocess.
     // (Tests sometimes stub out `this.sessions`, so guard the call.)
-    ;(this.sessions as any).closeAllExcept?.(session.sessionId)
+    if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
 
     // (Optional) ensure mapping stays fresh.
     this.store.upsert({
@@ -1107,7 +1282,6 @@ export class PiAcpAgent implements ACPAgent {
 
     const response = {
       configOptions,
-      models,
       modes,
       _meta: {
         piAcp: {
@@ -1116,39 +1290,7 @@ export class PiAcpAgent implements ACPAgent {
       }
     }
 
-    // Advertise slash commands after the response so the client knows the session exists.
-    setTimeout(() => {
-      void (async () => {
-        await session.publishContextUsage()
-
-        try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: true
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // fall back
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    this.publishAvailableCommands(session, params.cwd, enableSkillCommands)
 
     return response
   }
@@ -1179,6 +1321,171 @@ export class PiAcpAgent implements ACPAgent {
     return {}
   }
 
+  async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
+    if (!isAbsolute(params.cwd)) {
+      throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+    }
+
+    this.sessions.close(params.sessionId)
+    this.lastSessionCwd = params.cwd
+
+    const stored = this.findStoredSession(params.sessionId)
+    if (!stored) {
+      throw RequestError.sessionNotFound(params.sessionId)
+    }
+
+    const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd)
+    this.closedSessions.delete(params.sessionId)
+    const session = await this.restoreSession(params.sessionId, {
+      cwd: params.cwd,
+      mcpServers: params.mcpServers,
+      additionalDirectories
+    })
+
+    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
+    try {
+      configuration = await getSessionConfiguration(session.proc)
+    } catch (err) {
+      this.sessions.close(session.sessionId)
+      throw err
+    }
+
+    const { configOptions, models, modes } = configuration
+
+    this.store.upsert({ sessionId: params.sessionId, cwd: params.cwd, sessionFile: stored.sessionFile })
+    if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
+
+    // Unlike session/load, resume does not replay history; only the session
+    // surface (usage, commands) is published.
+    this.publishAvailableCommands(session, params.cwd, getEnableSkillCommands(params.cwd))
+
+    return { configOptions, modes }
+  }
+
+  async forkSession(params: ForkSessionRequest): Promise<ForkSessionResponse> {
+    if (params.cursorId) {
+      throw RequestError.invalidParams('Forking at a cursor is not supported by pi-acp')
+    }
+
+    const stored = this.findStoredSession(params.sessionId)
+    if (!stored) {
+      throw RequestError.sessionNotFound(params.sessionId)
+    }
+
+    const cwd = params.cwd || stored.cwd
+    const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, cwd)
+
+    // pi can duplicate the active branch into a new session (`clone`), but only
+    // through a live process. Do it in a throwaway process so the source
+    // session's subprocess is left untouched.
+    const scratch = await PiRpcProcess.spawn({
+      cwd,
+      sessionPath: stored.sessionFile,
+      piCommand: process.env.PI_ACP_PI_COMMAND
+    })
+
+    let state: any
+    try {
+      await scratch.clone()
+      state = await scratch.getState()
+    } finally {
+      try {
+        scratch.dispose()
+      } catch {
+        // best effort
+      }
+    }
+
+    const sessionId = typeof state?.sessionId === 'string' ? state.sessionId : null
+    const sessionFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
+
+    if (!sessionId || !sessionFile) {
+      throw RequestError.internalError({}, 'pi clone did not return a new session')
+    }
+
+    this.store.upsert({ sessionId, cwd, sessionFile })
+
+    const session = await this.restoreSession(sessionId, {
+      cwd,
+      mcpServers: params.mcpServers,
+      additionalDirectories
+    })
+
+    let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
+    try {
+      configuration = await getSessionConfiguration(session.proc)
+    } catch (err) {
+      this.sessions.close(session.sessionId)
+      throw err
+    }
+
+    const { configOptions, models, modes } = configuration
+    if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
+    this.publishAvailableCommands(session, cwd, getEnableSkillCommands(cwd))
+
+    return { sessionId, configOptions, modes }
+  }
+
+  async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    // Closing an unknown or already-closed session is a no-op per ACP semantics.
+    const live = this.sessions.maybeGet?.(params.sessionId)
+    if (live) await live.cancelForClose()
+    this.sessions.close(params.sessionId)
+    this.closedSessions.add(params.sessionId)
+    return {}
+  }
+
+  async logout(_params: LogoutRequest): Promise<LogoutResponse> {
+    // pi keeps credentials in its own config (`~/.pi/agent/auth.json`) and has no
+    // RPC logout. Deleting them here would silently break the pi CLI, so this is
+    // intentionally a no-op; `auth.logout` is not advertised.
+    return {}
+  }
+
+  private publishAvailableCommands(session: PiAcpSession, cwd: string, enableSkillCommands: boolean): void {
+    setTimeout(() => {
+      void (async () => {
+        // The session may be closed (or replaced) before this timer fires.
+        if (!this.sessions.maybeGet(session.sessionId)) return
+        await session.publishContextUsage()
+        if (!this.sessions.maybeGet(session.sessionId)) return
+
+        try {
+          const pi = (await session.proc.getCommands()) as any
+          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
+            enableSkillCommands,
+            includeExtensionCommands: true
+          })
+
+          await this.conn.sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: mergeCommands(commands, builtinAvailableCommands())
+            }
+          })
+          return
+        } catch {
+          // fall back to file-based commands
+        }
+
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: mergeCommands(toAvailableCommands(loadSlashCommands(cwd)), builtinAvailableCommands())
+          }
+        })
+      })()
+    }, 0)
+  }
+
+  /** Kept for callers that switch models directly; ACP exposes this via `session/set_config_option`. */
+  /** Id of the last assistant message emitted for a session (ACP v2). */
+  lastMessageId(sessionId: string): string | null {
+    return this.sessions.maybeGet(sessionId)?.lastMessageId ?? null
+  }
+
   async unstable_setSessionModel(params: { sessionId: string; modelId: string }): Promise<void> {
     const session = await this.restoreSession(params.sessionId)
     await setSessionModel(session.proc, params.modelId)
@@ -1192,6 +1499,13 @@ export class PiAcpAgent implements ACPAgent {
     const mode = params.modeId
     if (typeof mode !== 'string' || mode.length === 0) {
       throw RequestError.invalidParams('Expected nonempty string modeId')
+    }
+
+    // Only advertised levels are valid ACP mode ids. An empty list means pi
+    // could not enumerate levels, so validation is skipped rather than guessed.
+    const availableModes = await session.proc.getAvailableThinkingLevels()
+    if (availableModes.length > 0 && !availableModes.includes(mode)) {
+      throw RequestError.invalidParams(`Unknown modeId: ${mode}`)
     }
 
     await session.proc.setThinkingLevel(mode)
@@ -1404,7 +1718,7 @@ async function getModelState(
 }
 
 async function emitConfigOptionsUpdate(
-  conn: AgentSideConnection,
+  conn: AcpClientConnection,
   sessionId: string,
   proc: PiRpcProcess
 ): Promise<SessionConfigOption[]> {
