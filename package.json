@@ -43,7 +43,7 @@
     "smoke": "node scripts/smoke-acp.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run test && npm run build",
-    "install:zed": "npm run build && node scripts/install-zed-agent.mjs",
+    "install:zed": "node scripts/install-zed-agent.mjs --build",
     "install:zed:dry": "node scripts/install-zed-agent.mjs --dry-run"
   },
   "dependencies": {

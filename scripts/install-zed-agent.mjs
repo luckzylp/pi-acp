@@ -3,15 +3,22 @@
  * Install this build into Zed's external-agent registry so Zed runs the local
  * build instead of the previously installed copy.
  *
- * The registry layout differs by platform and by how the agent was installed:
+ * Zed installs registry agents with `npm install <pkg>@0.0.0 - <version>` on every
+ * launch, so the install has to survive npm's reification:
  *
- *   flat  <dir>/{package.json,dist,node_modules}      (directory is the package)
- *   npm   <dir>/node_modules/pi-acp/{...}             (npm install <pkg>)
+ *   npm   <dir>/node_modules/pi-acp/{...}   only `dist/` is swapped, npm's manifest
+ *                                           and dependency tree are left untouched
+ *   flat  <dir>/{package.json,dist,...}     the directory is the package
  *
- * `--layout auto` (default) keeps whichever layout already exists and falls back
- * to `flat` for a fresh install.
+ * Swapping `dist/` instead of the whole package is what makes the npm layout stable:
+ * npm re-extracts a package whose on-disk manifest disagrees with the registry copy,
+ * and rewrites the manifest if it disagrees with the version Zed pins. Nothing here
+ * touches either, so npm finds a consistent tree and keeps the files. The build must
+ * therefore carry its own copy of the SDK that the published package will not have
+ * (see PI_ACP_BUNDLE_SDK in tsup.config.ts); use `--build` to produce one.
  */
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -20,12 +27,12 @@ import {
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
-  chmodSync
+  writeFileSync
 } from 'node:fs'
 import { homedir, platform } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -47,6 +54,10 @@ function option(name, fallback) {
 function fail(message) {
   console.error(`pi-acp install: ${message}`)
   process.exit(1)
+}
+
+function timestamp() {
+  return new Date().toISOString().replace(/[:.]/gu, '-')
 }
 
 function defaultTarget() {
@@ -80,6 +91,7 @@ const layoutOption = option('layout', 'auto')
 const dryRun = flag('dry-run')
 const backup = !flag('no-backup')
 const smoke = !flag('no-smoke')
+const build = flag('build')
 
 // --- safety: never wipe something that is not a dedicated agent directory ---
 function assertSafeTarget(dir) {
@@ -94,25 +106,114 @@ function assertSafeTarget(dir) {
 
 assertSafeTarget(target)
 
-// --- locate the package directory that actually holds the agent ---
+// Zed pins the version it knows about; that pin is also the npm spec it replays.
+function registryVersion(dir) {
+  const registryJson = join(dir, '..', '..', 'registry.json')
+  if (!existsSync(registryJson)) return null
+  try {
+    const registry = JSON.parse(readFileSync(registryJson, 'utf-8'))
+    const agents = Array.isArray(registry.agents) ? registry.agents : Object.values(registry.agents ?? {})
+    return agents.find(entry => entry?.id === PACKAGE_NAME)?.version ?? null
+  } catch {
+    return null
+  }
+}
+
+const stampVersion = flag('no-stamp') ? null : (option('stamp-version') ?? registryVersion(target))
+const npmSpec = stampVersion ? `${PACKAGE_NAME}@0.0.0 - ${stampVersion}` : null
+
 function detectLayout(dir) {
   if (layoutOption !== 'auto') return layoutOption
   if (existsSync(join(dir, 'node_modules', PACKAGE_NAME, 'package.json'))) return 'npm'
-  return 'flat'
+  // A flat install is the package itself; anything else is a fresh Zed registry dir,
+  // where Zed installs with `npm install` and would ignore flat files.
+  return existsSync(join(dir, 'dist', 'index.js')) ? 'flat' : 'npm'
 }
 
 const layout = detectLayout(target)
 const packageDir = layout === 'npm' ? join(target, 'node_modules', PACKAGE_NAME) : target
 const nodeModulesDir = join(target, 'node_modules')
+const executable = join(packageDir, 'dist', 'index.js')
+const provenanceFile = join(target, 'pi-acp.local.json')
 
 console.log(`pi-acp ${pkg.version} -> ${packageDir}`)
 console.log(`layout: ${layout}${layoutOption === 'auto' ? ' (detected)' : ''}`)
 
-if (!existsSync(join(projectRoot, 'dist', 'index.js'))) {
+if (build) {
+  console.log('building (PI_ACP_BUNDLE_SDK=1)')
+  const result = spawnSync('npm', ['run', 'build'], {
+    cwd: projectRoot,
+    encoding: 'utf-8',
+    shell: platform() === 'win32',
+    env: { ...process.env, PI_ACP_BUNDLE_SDK: '1' }
+  })
+  if (result.status !== 0) fail(`build failed:\n${result.stderr || result.stdout}`)
+}
+
+if (!existsSync(executable) && !existsSync(join(projectRoot, 'dist', 'index.js'))) {
   fail('dist/index.js is missing. Run `npm run build` first (or use `npm run install:zed`).')
 }
 
-// --- production dependency closure, copied so the install works offline ---
+// npm resolves the SDK through pi-acp's own dependency tree; it is pinned to the
+// version the *published* package declares, not the one this build imports.
+function assertSelfContainedBuild() {
+  const dist = readFileSync(join(projectRoot, 'dist', 'index.js'), 'utf-8')
+  if (!/from\s+['"]@agentclientprotocol\/sdk/u.test(dist)) return
+  if (layout !== 'npm') return
+  fail(
+    'this build imports @agentclientprotocol/sdk at runtime; the registry install only guarantees ' +
+      "the published package's SDK version. Install with `npm run install:zed` (bundles the SDK)."
+  )
+}
+
+function runNpmInstall(dir) {
+  console.log(`npm install ${npmSpec}`)
+  const result = spawnSync('npm', ['install', npmSpec, '--save-exact'], {
+    cwd: dir,
+    encoding: 'utf-8',
+    shell: platform() === 'win32'
+  })
+  if (result.status !== 0) fail(`npm install failed:\n${result.stderr || result.stdout}`)
+}
+
+// Zed only swaps files over a tree npm already installed; an empty directory has to
+// be brought to the standard install state first.
+function ensureBaseInstall(dir) {
+  if (layout !== 'npm') return
+  if (existsSync(join(dir, 'node_modules', PACKAGE_NAME, 'package.json'))) return
+  if (!npmSpec) fail('no registry pin found for a fresh install; pass --stamp-version <version>')
+  mkdirSync(dir, { recursive: true })
+  runNpmInstall(dir)
+}
+
+// Older versions of this script wrote the version stamp and dependency overrides that
+// npm treats as a manifest mismatch; undo them so the tree is plain again.
+function restoreNpmManifest() {
+  if (layout !== 'npm') return
+  const manifestPath = join(packageDir, 'package.json')
+  if (!existsSync(manifestPath)) return
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'))
+  const stamped = manifest._piAcp !== undefined || manifest.private === true
+  if (!stamped) return
+  delete manifest._piAcp
+  delete manifest.private
+  if (stampVersion) manifest.version = stampVersion
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n')
+  console.log('restored the npm-managed package.json')
+}
+
+function clearDependencyOverrides(dir) {
+  const rootPkgPath = join(dir, 'package.json')
+  if (!existsSync(rootPkgPath)) return
+  const rootPkg = JSON.parse(readFileSync(rootPkgPath, 'utf-8'))
+  if (!rootPkg.overrides?.[PACKAGE_NAME]) return
+  delete rootPkg.overrides[PACKAGE_NAME]
+  if (Object.keys(rootPkg.overrides).length === 0) delete rootPkg.overrides
+  writeFileSync(rootPkgPath, JSON.stringify(rootPkg, null, 2) + '\n')
+  console.log('removed stale dependency overrides')
+}
+
+// --- production dependency closure, only needed for the flat layout ---
 function productionDependencies() {
   const result = spawnSync('npm', ['ls', '--omit=dev', '--all', '--parseable'], {
     cwd: projectRoot,
@@ -130,26 +231,33 @@ function productionDependencies() {
     .filter(rel => rel && !rel.startsWith('..'))
 }
 
-const deps = productionDependencies()
+function copyDist(destination) {
+  mkdirSync(destination, { recursive: true })
+  rmSync(join(destination, 'dist'), { recursive: true, force: true })
+  cpSync(join(projectRoot, 'dist'), join(destination, 'dist'), { recursive: true })
+  chmodSync(join(destination, 'dist', 'index.js'), 0o755)
+}
 
 function writePackageFiles(destination) {
-  mkdirSync(destination, { recursive: true })
-
-  cpSync(join(projectRoot, 'dist'), join(destination, 'dist'), { recursive: true })
+  copyDist(destination)
   for (const file of ['README.md', 'LICENSE']) {
     if (existsSync(join(projectRoot, file))) cpSync(join(projectRoot, file), join(destination, file))
   }
 
-  // Keep the published metadata, but pin the local version marker so a later
-  // `npm install` in the same directory does not silently downgrade it.
+  // A flat install is the package itself, so it needs metadata npm never wrote.
   const installed = {
     ...pkg,
+    version: stampVersion ?? pkg.version,
     private: true,
-    _piAcp: { installedFrom: projectRoot, installedAt: new Date().toISOString(), layout }
+    _piAcp: {
+      localVersion: pkg.version,
+      installedFrom: projectRoot,
+      installedAt: new Date().toISOString(),
+      layout
+    }
   }
   writeFileSync(join(destination, 'package.json'), JSON.stringify(installed, null, 2) + '\n')
 
-  // Convenience launchers, in case Zed or a user runs the directory directly.
   if (platform() === 'win32') {
     writeFileSync(join(destination, 'pi-acp.cmd'), '@echo off\r\nnode "%~dp0dist\\index.js" %*\r\n')
   } else {
@@ -157,11 +265,10 @@ function writePackageFiles(destination) {
     writeFileSync(shim, '#!/bin/sh\nexec node "$(dirname "$0")/dist/index.js" "$@"\n')
     chmodSync(shim, 0o755)
   }
-  chmodSync(join(destination, 'dist', 'index.js'), 0o755)
 }
 
 function copyDependencies(destinationRoot) {
-  for (const rel of deps) {
+  for (const rel of productionDependencies()) {
     const from = join(projectRoot, 'node_modules', rel)
     const to = join(destinationRoot, rel)
     if (!existsSync(from)) continue
@@ -172,48 +279,94 @@ function copyDependencies(destinationRoot) {
   }
 }
 
+function backupDist(dir) {
+  if (!existsSync(join(dir, 'dist'))) return null
+  const backupDir = join(dir, `.pi-acp-backup-${timestamp()}`)
+  mkdirSync(backupDir, { recursive: true })
+  cpSync(join(dir, 'dist'), join(backupDir, 'dist'), { recursive: true })
+  pruneBackups(dir, backupDir)
+  return backupDir
+}
+
+function pruneBackups(dir, keep) {
+  if (!existsSync(dir)) return
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith('.pi-acp-backup-')) continue
+    const full = join(dir, entry.name)
+    if (full === keep) continue
+    rmSync(full, { recursive: true, force: true })
+  }
+}
+
 function backupExisting(dir) {
   if (!existsSync(dir)) return null
   if (readdirSync(dir).length === 0) return null
 
-  const stamp = new Date().toISOString().replace(/[:.]/gu, '-')
-  const backupDir = `${dir}.bak-${stamp}`
+  const backupDir = `${dir}.bak-${timestamp()}`
   renameSync(dir, backupDir)
   return backupDir
 }
 
+function writeProvenance(backupDir) {
+  const record = {
+    localVersion: pkg.version,
+    installedFrom: projectRoot,
+    installedAt: new Date().toISOString(),
+    layout,
+    ...(backupDir ? { backup: backupDir } : {})
+  }
+  writeFileSync(provenanceFile, JSON.stringify(record, null, 2) + '\n')
+}
+
+// The invariant this script exists to maintain: Zed's install is a no-op.
+function assertSurvivesNpmInstall(dir) {
+  if (layout !== 'npm') return
+  const digest = () => createHash('sha256').update(readFileSync(executable)).digest('hex')
+  const before = digest()
+  runNpmInstall(dir)
+  if (digest() !== before) fail('npm install replaced the local build; the tree was not left in a consistent state')
+  console.log('npm install replay: local build kept')
+}
+
 if (dryRun) {
-  console.log('dry run: no files were written')
-  console.log(`would back up: ${existsSync(packageDir) ? packageDir : '(nothing)'}`)
-  console.log(`would write:   ${packageDir}`)
-  console.log(`dependencies:  ${deps.length} package(s)`)
+  console.log(`registry pin:   ${stampVersion ?? '(not found)'}`)
+  console.log(`would install:  ${executable}`)
+  console.log(`would back up:  ${existsSync(packageDir) ? packageDir : '(nothing)'}`)
   process.exit(0)
 }
 
-// --- replace, keeping a backup of whatever was there ---
-let backupDir = null
-if (backup) {
-  backupDir = backupExisting(packageDir)
-  if (backupDir) console.log(`backup: ${backupDir}`)
-} else if (existsSync(packageDir)) {
-  rmSync(packageDir, { recursive: true, force: true })
-}
+assertSelfContainedBuild()
 
+// --- replace, keeping a backup of whatever was there ---
+ensureBaseInstall(target)
+let backupDir = null
 try {
-  mkdirSync(packageDir, { recursive: true })
-  writePackageFiles(packageDir)
-  copyDependencies(nodeModulesDir)
+  if (layout === 'npm') {
+    backupDir = backup ? backupDist(packageDir) : null
+    restoreNpmManifest()
+    clearDependencyOverrides(target)
+    copyDist(packageDir)
+  } else {
+    backupDir = backup ? backupExisting(packageDir) : null
+    if (!backupDir && existsSync(packageDir)) rmSync(packageDir, { recursive: true, force: true })
+    writePackageFiles(packageDir)
+    copyDependencies(nodeModulesDir)
+  }
 } catch (error) {
   if (error?.code === 'EBUSY' || error?.code === 'EPERM' || error?.code === 'EACCES') {
     fail(`could not replace ${packageDir}: ${error.message}. Close Zed (or any running pi-acp thread) and retry.`)
   }
   throw error
 }
+if (backupDir) console.log(`backup: ${backupDir}`)
+writeProvenance(backupDir)
+
+assertSurvivesNpmInstall(target)
 
 // --- smoke test: the installed copy must answer ACP initialize ---
 function smokeTest() {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn(process.execPath, [join(packageDir, 'dist', 'index.js')], {
+    const child = spawn(process.execPath, [executable], {
       cwd: packageDir,
       stdio: ['pipe', 'pipe', 'pipe']
     })
@@ -285,4 +438,4 @@ const size = (() => {
 })()
 
 console.log(`installed: ${packageDir} (${size} MB)`)
-if (backupDir) console.log(`rollback:  rm -rf "${packageDir}" && mv "${backupDir}" "${packageDir}"`)
+if (backupDir) console.log(`rollback:  cp -a "${backupDir}/dist/." "${join(packageDir, 'dist')}/"`)

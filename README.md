@@ -249,18 +249,18 @@ Zed installs registry agents under its data directory, for example on Linux
 the published package, install it in place:
 
 ```bash
-npm run install:zed              # build + replace, keeps a timestamped backup
+npm run install:zed              # build (SDK bundled in) + install, keeps a backup of dist/
 npm run install:zed:dry          # show what would change
 npm run install:zed -- --target /custom/path
 npm run install:zed -- --no-backup --no-smoke
 ```
 
-The script detects the registry layout and replaces the right directory:
+The script detects the registry layout and installs accordingly:
 
-| Layout                | Directory that is replaced                                              |
-| --------------------- | ----------------------------------------------------------------------- |
-| `npm` (Zed's default) | `<target>/node_modules/pi-acp`, deps hoisted to `<target>/node_modules` |
-| `flat`                | `<target>` itself, with `node_modules` inside it                        |
+| Layout                | What is replaced                                                         |
+| --------------------- | ------------------------------------------------------------------------ |
+| `npm` (Zed's default) | only `<target>/node_modules/pi-acp/dist`, over npm's own package install |
+| `flat`                | `<target>` itself, deps copied into `<target>/node_modules`              |
 
 Default target per platform (override with `--target` or `PI_ACP_ZED_AGENT_DIR`):
 
@@ -268,13 +268,24 @@ Default target per platform (override with `--target` or `PI_ACP_ZED_AGENT_DIR`)
 - macOS: `~/Library/Application Support/Zed/external_agents/registry/npx/pi-acp`
 - Windows: `%LOCALAPPDATA%\Zed\external_agents\registry\npx\pi-acp`
 
-It copies the production dependency closure (no network), writes the package metadata plus a
-`pi-acp` launcher, and finishes with a smoke test that sends ACP `initialize` to the installed
-copy. The previous copy is renamed to `pi-acp.bak-<timestamp>`; the printed `rollback:` line
-restores it. Close Zed first on Windows, where a running agent locks `dist/`.
+It finishes with a smoke test that sends ACP `initialize` to the installed copy, and leaves a
+backup of the previous `dist` next to it (`.pi-acp-backup-<timestamp>`; the printed `rollback:`
+line restores it). Close Zed first on Windows, where a running agent locks `dist/`.
 
-Note: Zed's own `<target>/package.json` still pins the published version, so a registry
-reinstall from Zed will overwrite this copy.
+Zed re-runs `npm install <pkg>@0.0.0 - <registry version>` before every agent launch, and npm
+re-extracts any package whose on-disk manifest disagrees with the published one — replacing the
+whole package, `dist` included — and also reconciles its dependency tree, which for a local
+build means an older `@agentclientprotocol/sdk` than it can import. So the npm layout install
+changes **only** `dist/` and leaves Zed's `package.json`, lock file and dependency tree exactly
+as npm wrote them; the build itself carries the SDK (`PI_ACP_BUNDLE_SDK=1`, applied by `--build`),
+so it runs on the published dependency tree. The script replays Zed's `npm install` immediately
+after installing and fails if the executable changed.
+
+`pi-acp.local.json` in the target records which checkout and version are installed. Re-run the
+script after every rebuild, and again whenever Zed updates the registry pin (a new pin makes npm
+reinstall the published package).
+Re-run it after every rebuild, and again after Zed updates the registry (a new registry version
+means a new pin).
 
 ### ACP conformance (TCK)
 
