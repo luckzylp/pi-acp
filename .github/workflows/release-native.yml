@@ -36,9 +36,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.x'
+          cache: npm
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+
+      # The bundle resolves its runtime dependencies from node_modules, so they must
+      # be present before `bun build --compile` runs.
+      - run: npm ci
 
       # Built on the runner's own OS/arch, so every artifact is smoke-tested on the
       # platform it targets (no unverified cross-compilation).
