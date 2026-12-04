@@ -1,6 +1,6 @@
 {
   "name": "pi-acp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "ACP adapter for pi coding agent",
   "license": "MIT",
   "author": "Sergii Kozak <svkozak@gmail.com>",
@@ -43,8 +43,7 @@
     "smoke": "node scripts/smoke-acp.mjs",
     "prepack": "npm run build",
     "prepublishOnly": "npm run test && npm run build",
-    "install:zed": "node scripts/install-zed-agent.mjs --build",
-    "install:zed:dry": "node scripts/install-zed-agent.mjs --dry-run"
+    "prepare": "npm run build"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.0",
