@@ -120,6 +120,55 @@ npm install -g pi-acp
   }
 ```
 
+#### Install from GitHub (custom agent)
+
+Install this repository straight from GitHub. The package's `prepare` script builds `dist/`
+during install, so no separate build step is needed:
+
+```bash
+npm install -g github:luckzylp/pi-acp
+# or pin a tag/commit
+npm install -g github:luckzylp/pi-acp#<tag-or-sha>
+```
+
+Requirements: Node.js 22+, `pi` available on `PATH`, and git. To update later, run the same
+command again (npm caches git installs, so add `--force` if it reports the package is current).
+
+Then point Zed at the installed binary as a custom agent:
+
+```json
+  "agent_servers": {
+    "pi": {
+      "type": "custom",
+      "command": "pi-acp",
+      "args": [],
+      "env": {}
+    }
+  }
+```
+
+If the global bin directory is not on the `PATH` Zed sees, use the entry point directly:
+
+```json
+  "agent_servers": {
+    "pi": {
+      "type": "custom",
+      "command": "node",
+      "args": ["/home/you/.npm-global/lib/node_modules/pi-acp/dist/index.js"],
+      "env": {}
+    }
+  }
+```
+
+Find the path with `npm root -g`. Without a global install you can also run it from a checkout:
+
+```bash
+git clone https://github.com/luckzylp/pi-acp.git
+cd pi-acp && npm install && npm run build
+```
+
+and set `"command": "node", "args": ["/path/to/pi-acp/dist/index.js"]`.
+
 #### From source
 
 ```bash
@@ -186,7 +235,7 @@ Loaded from:
 - `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
 
   ```
-  Adapter: pi-acp 0.1.0
+  Adapter: pi-acp 0.1.1
   ACP: v2
   Model: smitai/deepseek-flash
   Thinking: medium
@@ -241,51 +290,6 @@ Project layout:
 
 - `src/acp/*` – ACP server + translation layer
 - `src/pi-rpc/*` – pi subprocess wrapper (RPC protocol)
-
-### Install into Zed (replace the registry copy)
-
-Zed installs registry agents under its data directory, for example on Linux
-`~/.local/share/zed/external_agents/registry/npx/pi-acp`. To run a local build instead of
-the published package, install it in place:
-
-```bash
-npm run install:zed              # build (SDK bundled in) + install, keeps a backup of dist/
-npm run install:zed:dry          # show what would change
-npm run install:zed -- --target /custom/path
-npm run install:zed -- --no-backup --no-smoke
-```
-
-The script detects the registry layout and installs accordingly:
-
-| Layout                | What is replaced                                                         |
-| --------------------- | ------------------------------------------------------------------------ |
-| `npm` (Zed's default) | only `<target>/node_modules/pi-acp/dist`, over npm's own package install |
-| `flat`                | `<target>` itself, deps copied into `<target>/node_modules`              |
-
-Default target per platform (override with `--target` or `PI_ACP_ZED_AGENT_DIR`):
-
-- Linux: `$XDG_DATA_HOME/zed/...` or `~/.local/share/zed/external_agents/registry/npx/pi-acp`
-- macOS: `~/Library/Application Support/Zed/external_agents/registry/npx/pi-acp`
-- Windows: `%LOCALAPPDATA%\Zed\external_agents\registry\npx\pi-acp`
-
-It finishes with a smoke test that sends ACP `initialize` to the installed copy, and leaves a
-backup of the previous `dist` next to it (`.pi-acp-backup-<timestamp>`; the printed `rollback:`
-line restores it). Close Zed first on Windows, where a running agent locks `dist/`.
-
-Zed re-runs `npm install <pkg>@0.0.0 - <registry version>` before every agent launch, and npm
-re-extracts any package whose on-disk manifest disagrees with the published one — replacing the
-whole package, `dist` included — and also reconciles its dependency tree, which for a local
-build means an older `@agentclientprotocol/sdk` than it can import. So the npm layout install
-changes **only** `dist/` and leaves Zed's `package.json`, lock file and dependency tree exactly
-as npm wrote them; the build itself carries the SDK (`PI_ACP_BUNDLE_SDK=1`, applied by `--build`),
-so it runs on the published dependency tree. The script replays Zed's `npm install` immediately
-after installing and fails if the executable changed.
-
-`pi-acp.local.json` in the target records which checkout and version are installed. Re-run the
-script after every rebuild, and again whenever Zed updates the registry pin (a new pin makes npm
-reinstall the published package).
-Re-run it after every rebuild, and again after Zed updates the registry (a new registry version
-means a new pin).
 
 ### ACP conformance (TCK)
 
