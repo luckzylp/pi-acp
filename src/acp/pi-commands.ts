@@ -8,6 +8,35 @@ export type PiRpcCommandInfo = {
   path?: unknown
 }
 
+/** pi namespaces skill commands as `skill:<name>`. */
+export const SKILL_COMMAND_PREFIX = 'skill:'
+
+export function isSkillCommandName(name: string): boolean {
+  return name.startsWith(SKILL_COMMAND_PREFIX)
+}
+
+/**
+ * Skills are advertised with a `$` sigil (Codex convention) so they read
+ * differently from ordinary slash commands in the client's command list.
+ */
+export function toSkillCommandName(name: string): string {
+  return isSkillCommandName(name) ? `$${name.slice(SKILL_COMMAND_PREFIX.length)}` : name
+}
+
+/**
+ * Parse a `$skill args` prompt — or `/$skill args`, since ACP clients prepend
+ * `/` to the advertised command name — into the skill name and the remaining text.
+ */
+export function parseSkillCommand(text: string): { skill: string; rest: string } | null {
+  const match = /^\/?\$([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text.trim())
+  if (!match) return null
+
+  const skill = match[1]
+  if (!skill) return null
+
+  return { skill, rest: (match[2] ?? '').trim() }
+}
+
 function describeFallback(c: PiRpcCommandInfo): string {
   const source = typeof c.source === 'string' ? c.source : ''
   const location = typeof c.location === 'string' ? c.location : ''
@@ -45,12 +74,12 @@ export function toAvailableCommandsFromPiGetCommands(
     const source = typeof c?.source === 'string' ? c.source : ''
     if (!includeExtensionCommands && source === 'extension') continue
 
-    if (!enableSkillCommands && name.startsWith('skill:')) continue
+    if (!enableSkillCommands && isSkillCommandName(name)) continue
 
     const desc = typeof c?.description === 'string' ? c.description.trim() : ''
 
     out.push({
-      name,
+      name: toSkillCommandName(name),
       description: desc || describeFallback(c)
     })
   }

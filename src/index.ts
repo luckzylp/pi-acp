@@ -3,6 +3,29 @@ import { agentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2/un
 import { createV1AgentApp } from './acp/v1-app.js'
 import { createV2AgentApp } from './acp/v2/app.js'
 import { getPiCommand, shouldUseShellForPiCommand } from './pi-rpc/command.js'
+import { packageInfo } from './package-info.js'
+
+// CLI conveniences. Everything else is ACP over stdio, so unknown flags are ignored.
+if (process.argv.includes('--version') || process.argv.includes('-v')) {
+  process.stdout.write(`${packageInfo.version}\n`)
+  process.exit(0)
+}
+
+if (process.argv.includes('--help') || process.argv.includes('-h')) {
+  process.stdout.write(
+    [
+      'pi-acp — ACP adapter for the pi coding agent',
+      '',
+      'Usage:',
+      '  pi-acp                  speak ACP over stdio (launched by an ACP client)',
+      '  pi-acp --terminal-login launch pi in this terminal for login/setup',
+      '  pi-acp --version        print the adapter version',
+      '  pi-acp --help           print this help',
+      ''
+    ].join('\n')
+  )
+  process.exit(0)
+}
 
 // Terminal Auth entrypoint. The ACP client launches the agent with `--terminal-login`.
 if (process.argv.includes('--terminal-login')) {

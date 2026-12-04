@@ -39,7 +39,7 @@ Expect some minor breaking changes.
 - Slash commands
   - Loads file-based slash commands compatible with pi’s conventions
   - Adds a small set of built-in commands for headless/editor usage
-  - Supports skill commands (if enabled in pi settings, they appear as `/skill:skill-name` in the ACP client)
+  - Supports skill commands (if enabled in pi settings, they appear as `$skill-name` in the ACP client)
 - Context window usage
   - Reports pi's real context occupancy (`get_session_stats` → `contextUsage`) to the client as ACP `usage_update` after each turn, on `session/new` and `session/load`, and after a model switch
   - Requires a pi version whose `get_session_stats` response includes `contextUsage`; otherwise no usage is reported
@@ -68,7 +68,7 @@ Make sure pi is installed
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-- Node.js 22+
+- Node.js 22+ (only when running the adapter from npm or source; the prebuilt binary embeds its runtime)
 - `pi` v0.81.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
 - Configure `pi` separately for your model providers/API keys
 
@@ -76,17 +76,53 @@ npm install -g @earendil-works/pi-coding-agent
 
 ### Add pi-acp to your ACP client, e.g. [Zed](https://zed.dev/docs/agents/external-agents/)
 
-#### Using ACP Registry in Zed or other clients that support it:
+#### Prebuilt binary (no Node.js required)
 
-In Zed launch the registry with `zed: acp registry` command and select `pi ACP` adapter from the list. This will automatically add the agent server configuration to your `settings.json` and keep it up to date:
+Installs a self-contained executable (the Bun runtime is embedded), so neither Node.js nor npm
+is needed for the adapter. `pi` itself is still a separate install — see [Prerequisites](#prerequisites).
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.ps1 | iex
+```
+
+Default install locations follow each platform's convention:
+
+| Platform | Directory                                                       |
+| -------- | --------------------------------------------------------------- |
+| Linux    | `~/.local/bin`                                                  |
+| macOS    | `/usr/local/bin` when writable, otherwise `~/.local/bin`        |
+| Windows  | `%LOCALAPPDATA%\Programs\pi-acp\bin` (added to the user `PATH`) |
+
+Pin a release with `--version 0.2.0` (`-Version 0.2.0` on Windows), or choose a directory with
+`--dir` (`-Dir`). Both scripts accept `PI_ACP_VERSION` and `PI_ACP_INSTALL_DIR` as well.
+
+Then point Zed at the installed binary:
 
 ```json
   "agent_servers": {
-    "pi-acp": {
-      "type": "registry",
-    },
+    "pi": {
+      "type": "custom",
+      "command": "pi-acp",
+      "args": [],
+      "env": {}
+    }
   }
 ```
+
+Use the absolute path (`~/.local/bin/pi-acp`, `%LOCALAPPDATA%\Programs\pi-acp\bin\pi-acp.exe`)
+if the install directory is not on the `PATH` your client sees.
+
+The release binaries are unsigned: on macOS, Gatekeeper may refuse the first run
+(`xattr -d com.apple.quarantine ~/.local/bin/pi-acp` clears the quarantine flag), and on Windows,
+SmartScreen may ask for confirmation.
 
 #### Using with `npx` (no global install needed, always loads the latest version):
 
@@ -189,6 +225,17 @@ Point your ACP client to the built `dist/index.js`:
   }
 ```
 
+### CLI flags
+
+The adapter normally runs as an ACP server on stdio, but a few flags are useful outside a client:
+
+```bash
+pi-acp                  # speak ACP over stdio (what an ACP client launches)
+pi-acp --terminal-login # launch pi in this terminal for login/setup
+pi-acp --version        # print the adapter version
+pi-acp --help           # print usage
+```
+
 ### Environment variables
 
 - `PI_ACP_ENABLE_EMBEDDED_CONTEXT=false` stops advertising ACP `promptCapabilities.embeddedContext`.
@@ -235,7 +282,7 @@ Loaded from:
 - `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
 
   ```
-  Adapter: pi-acp 0.1.2
+  Adapter: pi-acp 0.2.0
   ACP: v2
   Model: smitai/deepseek-flash
   Thinking: medium
@@ -260,13 +307,20 @@ Other built-in commands:
 
 #### 3) Skill commands
 
-- Skill commands can be enabled in pi settings and will appear in the slash command list in ACP client as `/skill:skill-name`.
+Skills follow Codex's convention and use a `$` sigil, so they read differently from ordinary
+slash commands in the client's command list:
+
+- `$skill-name` – invoke a skill, optionally with arguments (`$code-review focus on auth`)
+- Enable skill commands in pi settings (`enableSkillCommands`); they are listed as `$skill-name`
+- The client-inserted form `/$skill-name` is accepted too. Both are translated back to pi's own
+  `/skill:skill-name` before the prompt is sent, and only for skills pi actually exposes — a
+  literal `$PATH` in a prompt is left untouched
 
 **Note**: Slash commands provided by pi extensions are not currently supported.
 
-## Authentication (ACP Registry support)
+## Authentication (Terminal Auth)
 
-This agent supports **Terminal Auth** for the [ACP Registry](https://agentclientprotocol.com/get-started/registry).
+This agent supports **Terminal Auth**, so clients can launch pi in a terminal to complete login/setup.
 In Zed, this will show an **Authenticate** banner that launches pi in a terminal.
 Launch pi in a terminal for interactive login/setup:
 
@@ -282,9 +336,13 @@ Your ACP client can also invoke this automatically based on the agent's advertis
 npm install
 npm run dev        # run from src via tsx
 npm run build
+npm run build:native  # single-file executable (needs Bun) → dist-native/
 npm run lint
 npm run test
 ```
+
+Release tags build the prebuilt binaries for every supported platform
+(`.github/workflows/release-native.yml`) and attach them to the GitHub release.
 
 Project layout:
 

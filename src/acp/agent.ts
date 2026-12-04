@@ -55,7 +55,7 @@ import {
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
-import { toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
+import { parseSkillCommand, SKILL_COMMAND_PREFIX, toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
@@ -63,6 +63,7 @@ import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { normalizeAdditionalDirectories } from './workspace-roots.js'
+import { packageInfo } from '../package-info.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -204,9 +205,6 @@ function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableC
 
   return out
 }
-import { fileURLToPath } from 'node:url'
-
-const pkg = readNearestPackageJson(import.meta.url)
 
 export class PiAcpAgent {
   private readonly conn: AcpClientConnection
@@ -350,9 +348,9 @@ export class PiAcpAgent {
     return {
       protocolVersion: requested === supportedVersion ? requested : supportedVersion,
       agentInfo: {
-        name: pkg.name ?? 'pi-acp',
+        name: packageInfo.name,
         title: 'pi ACP adapter',
-        version: pkg.version ?? '0.0.0'
+        version: packageInfo.version
       },
       // Zed uses ClientCapabilities._meta["terminal-auth"] for its "Authenticate"
       // banner; `type: "terminal"` is only advertised to clients that can launch it.
@@ -571,7 +569,31 @@ export class PiAcpAgent {
   async prompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
 
-    const { message, images } = promptToPiMessage(params.prompt)
+    const piMessage = promptToPiMessage(params.prompt)
+    const images = piMessage.images
+    let message = piMessage.message
+
+    // Skills use a `$` sigil (Codex convention) to stand apart from slash
+    // commands. Translate back to pi's own `/skill:<name>` syntax, but only for
+    // skills pi actually exposes — a literal `$VAR` prompt must pass through.
+    if (images.length === 0) {
+      const skill = parseSkillCommand(message)
+      if (skill) {
+        try {
+          const piCommands = await session.proc.getCommands()
+          const { raw } = toAvailableCommandsFromPiGetCommands(piCommands, {
+            enableSkillCommands: true,
+            includeExtensionCommands: true
+          })
+          const target = `${SKILL_COMMAND_PREFIX}${skill.skill}`
+          if (raw.some(command => command.name === target)) {
+            message = skill.rest ? `/${target} ${skill.rest}` : `/${target}`
+          }
+        } catch {
+          // Discovery is best-effort; fall through with the original text.
+        }
+      }
+    }
 
     // Built-in ACP slash command handling (headless-friendly subset).
     // Note: file-based slash commands are expanded inside session.prompt().
@@ -646,7 +668,7 @@ export class PiAcpAgent {
 
       if (cmd === 'status') {
         const text = await buildAcpInfoText({
-          version: pkg.version ?? '0.0.0',
+          version: packageInfo.version,
           protocolVersion: this.protocolVersion,
           session
         })
@@ -1955,26 +1977,4 @@ function buildStartupInfo(opts: {
 
   // Do NOT include themes (per request).
   return md.join('\n').trim() + '\n'
-}
-
-function readNearestPackageJson(metaUrl: string): {
-  name?: string
-  version?: string
-} {
-  try {
-    let dir = dirname(fileURLToPath(metaUrl))
-
-    // Walk upwards a few levels to find the nearest package.json
-    for (let i = 0; i < 6; i++) {
-      const p = join(dir, 'package.json')
-      if (existsSync(p)) {
-        const json = JSON.parse(readFileSync(p, 'utf-8')) as any
-        return { name: json?.name, version: json?.version }
-      }
-      dir = dirname(dir)
-    }
-  } catch {
-    // ignore
-  }
-  return { name: 'pi-acp', version: '0.0.0' }
 }
