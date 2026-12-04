@@ -39,17 +39,12 @@ function getAuthMethods(opts) {
   }
   return [method];
 }
-function terminalAuthLaunchSpec() {
-  const argv0 = process.argv[0] || "node";
-  const argv1 = process.argv[1];
-  if (argv1 && argv0) {
-    const isNode = argv0.includes("node");
-    const isJs = argv1.endsWith(".js");
-    if (isNode && isJs) {
-      return { command: argv0, args: [argv1, "--terminal-login"] };
-    }
-  }
-  return { command: "pi-acp", args: ["--terminal-login"] };
+function terminalAuthLaunchSpec(argv = process.argv) {
+  const argv0 = argv[0] || "node";
+  const argv1 = argv[1];
+  const script = argv1 && /\.(js|mjs|cjs)$/iu.test(argv1) ? argv1 : null;
+  if (script) return { command: argv0, args: [script, "--terminal-login"] };
+  return { command: process.execPath || argv0, args: ["--terminal-login"] };
 }
 
 // src/acp/session.ts
@@ -2741,7 +2736,7 @@ function normalizeAdditionalDirectories(input, cwd) {
 // package.json
 var package_default = {
   name: "pi-acp",
-  version: "0.3.1",
+  version: "0.4.0",
   description: "ACP adapter for pi coding agent",
   license: "MIT",
   author: "Sergii Kozak <svkozak@gmail.com>",
@@ -2776,6 +2771,7 @@ var package_default = {
   scripts: {
     dev: "tsx src/index.ts",
     build: "tsup",
+    "build:native": "node scripts/build-native.mjs",
     start: "node dist/index.js",
     format: "prettier . --write",
     typecheck: "tsc --noEmit",

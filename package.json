@@ -1,6 +1,6 @@
 {
   "name": "pi-acp",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "ACP adapter for pi coding agent",
   "license": "MIT",
   "author": "Sergii Kozak <svkozak@gmail.com>",
@@ -35,6 +35,7 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsup",
+    "build:native": "node scripts/build-native.mjs",
     "start": "node dist/index.js",
     "format": "prettier . --write",
     "typecheck": "tsc --noEmit",

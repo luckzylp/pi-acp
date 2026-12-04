@@ -68,7 +68,7 @@ Make sure pi is installed
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-- Node.js 22+
+- Node.js 22+ (only for the npm channel; the prebuilt binary embeds its own runtime)
 - `pi` v0.81.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
 - Configure `pi` separately for your model providers/API keys
 
@@ -76,9 +76,58 @@ npm install -g @earendil-works/pi-coding-agent
 
 ### Add pi-acp to your ACP client, e.g. [Zed](https://zed.dev/docs/agents/external-agents/)
 
-#### Install from GitHub (recommended)
+Two channels are supported: a **prebuilt binary** (no Node.js, npm or `node_modules` needed) and
+**npm from this repository's GitHub source**.
 
-This is the primary distribution channel. Install the repository straight from GitHub:
+#### Prebuilt binary (recommended)
+
+A self-contained executable with the Bun runtime embedded. Nothing is built on your machine and no
+dependencies are installed.
+
+Linux and macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.sh | bash
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.ps1 | iex
+```
+
+Default install locations follow each platform's convention:
+
+| Platform | Directory                                                       |
+| -------- | --------------------------------------------------------------- |
+| Linux    | `~/.local/bin`                                                  |
+| macOS    | `/usr/local/bin` when writable, otherwise `~/.local/bin`        |
+| Windows  | `%LOCALAPPDATA%\Programs\pi-acp\bin` (added to the user `PATH`) |
+
+Pin a release with `--version 0.4.0` (`-Version 0.4.0` on Windows), or choose a directory with
+`--dir` (`-Dir`). Both scripts also accept `PI_ACP_VERSION` and `PI_ACP_INSTALL_DIR`.
+
+Then point Zed at the installed binary:
+
+```json
+  "agent_servers": {
+    "pi": {
+      "type": "custom",
+      "command": "pi-acp",
+      "args": [],
+      "env": {}
+    }
+  }
+```
+
+Use the absolute path (`~/.local/bin/pi-acp`, `%LOCALAPPDATA%\Programs\pi-acp\bin\pi-acp.exe`)
+if the install directory is not on the `PATH` your client sees.
+
+The release binaries are unsigned: on macOS, Gatekeeper may refuse the first run
+(`xattr -d com.apple.quarantine ~/.local/bin/pi-acp` clears the quarantine flag), and on Windows
+SmartScreen may ask for confirmation. To verify a download, run `pi-acp --version`.
+
+#### npm from GitHub source
 
 ```bash
 npm install -g github:luckzylp/pi-acp
@@ -86,11 +135,12 @@ npm install -g github:luckzylp/pi-acp
 npm install -g github:luckzylp/pi-acp#<tag-or-sha>
 ```
 
-No build runs on your machine: npm does not install devDependencies for a global git install, so
-the built `dist/index.js` is committed to the repository and used as-is.
-
 Requirements: Node.js 22+, `pi` available on `PATH`, and git. To update later, run the same
 command again (npm caches git installs, so add `--force` if it reports the package is current).
+
+npm does not install devDependencies for a global git install, so there is no bundler to run
+`prepare` there. The built `dist/index.js` is therefore committed and shipped as-is — nothing is
+compiled on your machine.
 
 Then point Zed at the installed entry point as a custom agent:
 
@@ -233,7 +283,7 @@ Loaded from:
 - `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
 
   ```
-  Adapter: pi-acp 0.3.0
+  Adapter: pi-acp 0.4.0
   ACP: v2
   Model: smitai/deepseek-flash
   Thinking: medium
@@ -285,8 +335,9 @@ Your ACP client can also invoke this automatically based on the agent's advertis
 
 ```bash
 npm install
-npm run dev        # run from src via tsx
+npm run dev           # run from src via tsx
 npm run build
+npm run build:native  # single-file executable (needs Bun) → dist-native/
 npm run lint
 npm run test
 ```
@@ -294,6 +345,10 @@ npm run test
 `dist/index.js` is committed: a global git install gets no devDependencies, so there is no bundler
 to build with. After changing `src/`, run `npm run build` and commit `dist/index.js` — CI fails when
 the committed bundle is stale.
+
+Release tags build the prebuilt binaries for every supported platform
+(`.github/workflows/release-native.yml`) and attach them to the GitHub release; the install scripts
+download from there.
 
 Project layout:
 

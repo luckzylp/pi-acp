@@ -5,6 +5,7 @@ node_modules
 # so there is no bundler available to run `prepare` during a git install.
 dist/*
 !dist/index.js
+dist-native
 *.log
 
 # ESLint cache
