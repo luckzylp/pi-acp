@@ -543,43 +543,10 @@ export class PiAcpAgent {
     // it will still be emitted as the first chunk of the first prompt.
     if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0)
 
-    // Advertise slash commands (ACP: available_commands_update)
-    // Important: some clients (e.g. Zed) will ignore notifications for an unknown sessionId.
-    // So we must send this *after* the session/new response has been delivered.
-    setTimeout(() => {
-      void (async () => {
-        // Publish real context usage now that the client knows the sessionId (clients ignore
-        // notifications for unknown sessions), so the window size is correct before the first prompt.
-        await session.publishContextUsage()
-
-        try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: true
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
-      })()
-    }, 0)
+    // Advertise slash commands (ACP: available_commands_update). Some clients
+    // (e.g. Zed) ignore notifications for an unknown sessionId, so this runs
+    // after the session/new response has been delivered.
+    this.publishAvailableCommands(session, params.cwd, enableSkillCommands)
 
     return response
   }
@@ -1443,15 +1410,19 @@ export class PiAcpAgent {
   }
 
   private publishAvailableCommands(session: PiAcpSession, cwd: string, enableSkillCommands: boolean): void {
+    // Identity check, not just presence: after a close + resume the id exists again
+    // but points at a different session, and stale updates must not leak to it.
+    const isActive = () => this.sessions.maybeGet(session.sessionId) === session
+
     setTimeout(() => {
       void (async () => {
-        // The session may be closed (or replaced) before this timer fires.
-        if (!this.sessions.maybeGet(session.sessionId)) return
+        if (!isActive()) return
         await session.publishContextUsage()
-        if (!this.sessions.maybeGet(session.sessionId)) return
+        if (!isActive()) return
 
         try {
           const pi = (await session.proc.getCommands()) as any
+          if (!isActive()) return
           const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
             includeExtensionCommands: true
@@ -1469,6 +1440,7 @@ export class PiAcpAgent {
           // fall back to file-based commands
         }
 
+        if (!isActive()) return
         await this.conn.sessionUpdate({
           sessionId: session.sessionId,
           update: {

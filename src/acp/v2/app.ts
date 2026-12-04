@@ -48,13 +48,13 @@ export function createV2AgentApp(): V2App {
     return toV2InitializeResponse(result as V1InitializeResponse, terminalAuth)
   })
 
-  app.onRequest('auth/login', ({ params, client }) => {
-    agentImpl(client).authenticate({ methodId: params.methodId } as never)
+  app.onRequest('auth/login', async ({ params, client }) => {
+    await agentImpl(client).authenticate({ methodId: params.methodId } as never)
     return {}
   })
 
-  app.onRequest('auth/logout', ({ client }) => {
-    agentImpl(client).logout({})
+  app.onRequest('auth/logout', async ({ client }) => {
+    await agentImpl(client).logout({})
     return {}
   })
 
@@ -111,8 +111,10 @@ export function createV2AgentApp(): V2App {
     }
   })
 
-  app.onRequest('session/close', ({ params, client }) => {
-    agentImpl(client).closeSession({ sessionId: params.sessionId } as never)
+  app.onRequest('session/close', async ({ params, client }) => {
+    // Must settle before responding: close cancels in-flight work, and the
+    // cancelled idle has to reach the client before the close response.
+    await agentImpl(client).closeSession({ sessionId: params.sessionId } as never)
     return {}
   })
 

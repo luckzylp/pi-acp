@@ -313,7 +313,8 @@ export class SessionManager {
       autoTitle: false,
       generateTitle: isTitleGenerationEnabled(),
       piCommand: params.piCommand,
-      additionalDirectories: params.additionalDirectories ?? []
+      additionalDirectories: params.additionalDirectories ?? [],
+      protocolVersion: params.protocolVersion ?? 1
     })
 
     this.sessions.set(sessionId, session)
