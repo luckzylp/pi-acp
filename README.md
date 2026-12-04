@@ -57,7 +57,7 @@ Expect some minor breaking changes.
   - Requires a pi build that supports `registerMcpServer` (pi 1.6+); on older builds the servers are ignored with a message on pi's stderr
   - Legacy SSE transports and ACP-proxied servers have no pi equivalent and are skipped; `session/new` reports both registered and skipped servers in `_meta.piAcp.mcp`
 - Skills are loaded by pi directly and are available in ACP sessions
-- (Zed) `pi-acp` emits “startup info” block into the session (pi version, context, skills, prompts, extensions - similar to `pi` in the terminal). You can disable it by setting `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`). When `quietStartup` is enabled, `pi-acp` will still emit a 'New version available' message if the installed pi version is outdated.
+- Quiet sessions: the transcript starts empty, like other ACP agents. The optional "startup info" block (pi version, context, skills, prompts, extensions — similar to `pi` in the terminal) is opt-in via `PI_ACP_STARTUP_INFO=full`; `PI_ACP_STARTUP_INFO=notice` limits it to the "New version available" notice. `quietStartup: true` in pi settings (`~/.pi/agent/settings.json` or `<project>/.pi/settings.json`) forces it off.
 - (Zed) Session history is supported in Zed starting with [`v0.225.0`](https://zed.dev/releases/preview/0.225.0). Session loading / history maps to pi's session files. Sessions can be resumed both in `pi` and in the ACP client.
 
 ## Prerequisites
@@ -68,7 +68,7 @@ Make sure pi is installed
 npm install -g @earendil-works/pi-coding-agent
 ```
 
-- Node.js 22+ (only when running the adapter from npm or source; the prebuilt binary embeds its runtime)
+- Node.js 22+
 - `pi` v0.81.0+ installed and available on your `PATH` (the adapter runs the `pi` executable)
 - Configure `pi` separately for your model providers/API keys
 
@@ -76,90 +76,10 @@ npm install -g @earendil-works/pi-coding-agent
 
 ### Add pi-acp to your ACP client, e.g. [Zed](https://zed.dev/docs/agents/external-agents/)
 
-#### Prebuilt binary (no Node.js required)
+#### Install from GitHub (recommended)
 
-Installs a self-contained executable (the Bun runtime is embedded), so neither Node.js nor npm
-is needed for the adapter. `pi` itself is still a separate install — see [Prerequisites](#prerequisites).
-
-Linux and macOS:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.sh | bash
-```
-
-Windows (PowerShell):
-
-```powershell
-irm https://raw.githubusercontent.com/luckzylp/pi-acp/main/scripts/install.ps1 | iex
-```
-
-Default install locations follow each platform's convention:
-
-| Platform | Directory                                                       |
-| -------- | --------------------------------------------------------------- |
-| Linux    | `~/.local/bin`                                                  |
-| macOS    | `/usr/local/bin` when writable, otherwise `~/.local/bin`        |
-| Windows  | `%LOCALAPPDATA%\Programs\pi-acp\bin` (added to the user `PATH`) |
-
-Pin a release with `--version 0.2.0` (`-Version 0.2.0` on Windows), or choose a directory with
-`--dir` (`-Dir`). Both scripts accept `PI_ACP_VERSION` and `PI_ACP_INSTALL_DIR` as well.
-
-Then point Zed at the installed binary:
-
-```json
-  "agent_servers": {
-    "pi": {
-      "type": "custom",
-      "command": "pi-acp",
-      "args": [],
-      "env": {}
-    }
-  }
-```
-
-Use the absolute path (`~/.local/bin/pi-acp`, `%LOCALAPPDATA%\Programs\pi-acp\bin\pi-acp.exe`)
-if the install directory is not on the `PATH` your client sees.
-
-The release binaries are unsigned: on macOS, Gatekeeper may refuse the first run
-(`xattr -d com.apple.quarantine ~/.local/bin/pi-acp` clears the quarantine flag), and on Windows,
-SmartScreen may ask for confirmation.
-
-#### Using with `npx` (no global install needed, always loads the latest version):
-
-Add the following to your Zed `settings.json`:
-
-```json
-  "agent_servers": {
-    "pi": {
-      "type": "custom",
-      "command": "npx",
-      "args": ["-y", "pi-acp"],
-      "env": {}
-    }
-  }
-```
-
-#### Global install
-
-```bash
-npm install -g pi-acp
-```
-
-```json
-  "agent_servers": {
-    "pi": {
-      "type": "custom",
-      "command": "pi-acp",
-      "args": [],
-      "env": {}
-    }
-  }
-```
-
-#### Install from GitHub (custom agent)
-
-Install this repository straight from GitHub. The package's `prepare` script builds `dist/`
-during install, so no separate build step is needed:
+This is the primary distribution channel. Install the repository straight from GitHub — the
+package's `prepare` script builds `dist/` during install, so no separate build step is needed:
 
 ```bash
 npm install -g github:luckzylp/pi-acp
@@ -170,7 +90,7 @@ npm install -g github:luckzylp/pi-acp#<tag-or-sha>
 Requirements: Node.js 22+, `pi` available on `PATH`, and git. To update later, run the same
 command again (npm caches git installs, so add `--force` if it reports the package is current).
 
-Then point Zed at the installed binary as a custom agent:
+Then point Zed at the installed entry point as a custom agent:
 
 ```json
   "agent_servers": {
@@ -196,20 +116,13 @@ If the global bin directory is not on the `PATH` Zed sees, use the entry point d
   }
 ```
 
-Find the path with `npm root -g`. Without a global install you can also run it from a checkout:
+Find the path with `npm root -g`.
+
+#### From a checkout
 
 ```bash
 git clone https://github.com/luckzylp/pi-acp.git
 cd pi-acp && npm install && npm run build
-```
-
-and set `"command": "node", "args": ["/path/to/pi-acp/dist/index.js"]`.
-
-#### From source
-
-```bash
-npm install
-npm run build
 ```
 
 Point your ACP client to the built `dist/index.js`:
@@ -220,6 +133,36 @@ Point your ACP client to the built `dist/index.js`:
       "type": "custom",
       "command": "node",
       "args": ["/path/to/pi-acp/dist/index.js"],
+      "env": {}
+    }
+  }
+```
+
+#### Using with `npx` (if the package is published to a registry)
+
+```json
+  "agent_servers": {
+    "pi": {
+      "type": "custom",
+      "command": "npx",
+      "args": ["-y", "pi-acp"],
+      "env": {}
+    }
+  }
+```
+
+#### Global install from a registry
+
+```bash
+npm install -g pi-acp
+```
+
+```json
+  "agent_servers": {
+    "pi": {
+      "type": "custom",
+      "command": "pi-acp",
+      "args": [],
       "env": {}
     }
   }
@@ -246,6 +189,12 @@ pi-acp --help           # print usage
 
 - `PI_ACP_PI_COMMAND` overrides the `pi` executable. It is also used for the title request.
 - `PI_ACP_PLAN_TOOL=0` disables the bundled `todo` tool (`0`, `false`, `off`, `no` are accepted). It is enabled by default and feeds ACP `plan` updates.
+
+- `PI_ACP_STARTUP_INFO` controls the startup block emitted into a new session. Unset (default) emits
+  nothing, so the transcript starts empty. `full` emits pi version, context, skills, prompts and
+  extensions; `notice` emits only the "New version available" notice. `quietStartup: true` in pi
+  settings forces it off regardless of this variable. The block is also returned as
+  `_meta.piAcp.startupInfo` on `session/new` when enabled.
 
 You can add the environment variable in the Zed settings with:
 
@@ -282,7 +231,7 @@ Loaded from:
 - `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
 
   ```
-  Adapter: pi-acp 0.2.0
+  Adapter: pi-acp 0.3.0
   ACP: v2
   Model: smitai/deepseek-flash
   Thinking: medium
@@ -336,13 +285,9 @@ Your ACP client can also invoke this automatically based on the agent's advertis
 npm install
 npm run dev        # run from src via tsx
 npm run build
-npm run build:native  # single-file executable (needs Bun) → dist-native/
 npm run lint
 npm run test
 ```
-
-Release tags build the prebuilt binaries for every supported platform
-(`.github/workflows/release-native.yml`) and attach them to the GitHub release.
 
 Project layout:
 

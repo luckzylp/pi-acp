@@ -17,6 +17,10 @@ test('PiAcpAgent: startup info includes project-level packages from .pi/settings
   const { join } = await import('node:path')
 
   const prevAgentDir = process.env.PI_CODING_AGENT_DIR
+  const prevStartupInfo = process.env.PI_ACP_STARTUP_INFO
+
+  // Startup info is opt-in (default: nothing is emitted).
+  process.env.PI_ACP_STARTUP_INFO = 'full'
 
   // Create a fake global agent dir (empty settings)
   const agentDir = mkdtempSync(join(tmpdir(), 'pi-acp-global-'))
@@ -70,5 +74,7 @@ test('PiAcpAgent: startup info includes project-level packages from .pi/settings
     ;(globalThis as any).setTimeout = realSetTimeout
     if (prevAgentDir == null) delete process.env.PI_CODING_AGENT_DIR
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir
+    if (prevStartupInfo == null) delete process.env.PI_ACP_STARTUP_INFO
+    else process.env.PI_ACP_STARTUP_INFO = prevStartupInfo
   }
 })

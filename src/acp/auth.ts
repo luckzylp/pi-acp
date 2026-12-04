@@ -48,19 +48,19 @@ export function getAuthMethods(opts?: {
   return [method as AuthMethod]
 }
 
-export function terminalAuthLaunchSpec(argv: readonly string[] = process.argv): {
-  command: string
-  args: string[]
-} {
-  const argv0 = argv[0] || 'node'
-  const argv1 = argv[1]
+function terminalAuthLaunchSpec(): { command: string; args: string[] } {
+  // If we were launched as `node /path/to/dist/index.js`, reuse that.
+  // This is the most reliable in local dev and custom Zed configurations.
+  const argv0 = process.argv[0] || 'node'
+  const argv1 = process.argv[1]
+  if (argv1 && argv0) {
+    const isNode = argv0.includes('node')
+    const isJs = argv1.endsWith('.js')
+    if (isNode && isJs) {
+      return { command: argv0, args: [argv1, '--terminal-login'] }
+    }
+  }
 
-  // `node /path/to/dist/index.js` (or the npm bin shim): keep interpreter + script.
-  // A compiled single-file binary has no script argument, so it falls through.
-  const script = argv1 && /\.(js|mjs|cjs)$/iu.test(argv1) ? argv1 : null
-  if (script) return { command: argv0, args: [script, '--terminal-login'] }
-
-  // Compiled binary: process.execPath is the executable itself, which is also the
-  // reliable path to use when the binary is not on the client's PATH.
-  return { command: process.execPath || argv0, args: ['--terminal-login'] }
+  // Fallback: assume `pi-acp` is on PATH.
+  return { command: 'pi-acp', args: ['--terminal-login'] }
 }

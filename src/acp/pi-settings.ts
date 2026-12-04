@@ -73,3 +73,25 @@ export function getQuietStartup(cwd: string): boolean {
 
   return false
 }
+
+export type StartupInfoMode = 'off' | 'notice' | 'full'
+
+/**
+ * Startup info is opt-in: ACP clients do not expect unsolicited agent messages, so
+ * by default the session starts with an empty transcript.
+ *
+ * - `PI_ACP_STARTUP_INFO=full`   – pi version, context, skills, prompts, extensions
+ * - `PI_ACP_STARTUP_INFO=notice` – only the "new version available" notice
+ * - unset / anything else        – nothing
+ *
+ * pi's own `quietStartup: true` always wins and forces `off`.
+ */
+export function getStartupInfoMode(cwd: string): StartupInfoMode {
+  if (getQuietStartup(cwd)) return 'off'
+
+  const raw = (process.env.PI_ACP_STARTUP_INFO ?? '').trim().toLowerCase()
+  if (raw === 'notice') return 'notice'
+  if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes' || raw === 'full') return 'full'
+
+  return 'off'
+}

@@ -2,7 +2,6 @@ node_modules
 .dist
 .dist-cache
 dist
-dist-native
 *.log
 
 # ESLint cache

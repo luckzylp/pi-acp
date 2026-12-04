@@ -54,7 +54,7 @@ import {
 } from './translate/bash.js'
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
-import { getAgentDir, getEnableSkillCommands, getQuietStartup } from './pi-settings.js'
+import { getAgentDir, getEnableSkillCommands, getStartupInfoMode } from './pi-settings.js'
 import { parseSkillCommand, SKILL_COMMAND_PREFIX, toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
@@ -488,17 +488,20 @@ export class PiAcpAgent {
     }
     const { configOptions, models, modes } = configuration
 
-    const quietStartup = getQuietStartup(params.cwd)
-    const updateNotice = buildUpdateNotice()
+    const startupInfoMode = getStartupInfoMode(params.cwd)
 
-    // If quietStartup is enabled, suppress the full "startup info" prelude, but still surface
-    // the "New version available" notice (if any) since it's high-signal and actionable.
-    // ACP v2 treats content outside a prompt turn as a violation, so the startup
-    // banner is a v1-only affordance.
+    // The update check shells out to `pi --version` and `npm view`, so it only runs
+    // when the client actually asked for startup info.
+    const updateNotice = startupInfoMode === 'off' ? null : buildUpdateNotice()
+
+    // ACP clients do not expect unsolicited agent messages, so the "startup info"
+    // block is opt-in (`PI_ACP_STARTUP_INFO`). `quietStartup: true` in pi settings
+    // forces it off, and ACP v2 treats content outside a prompt turn as a violation,
+    // so the banner is a v1-only affordance either way.
     const preludeText =
-      this.protocolVersion === 2
+      this.protocolVersion === 2 || startupInfoMode === 'off'
         ? ''
-        : quietStartup
+        : startupInfoMode === 'notice'
           ? updateNotice
             ? updateNotice + '\n'
             : ''
