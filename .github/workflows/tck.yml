@@ -22,6 +22,11 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+      # dist/index.js is committed so `npm install -g github:...` works without a
+      # bundler; fail the build when a source change was not rebuilt.
+      - name: Check committed bundle is up to date
+        run: git diff --exit-code -- dist/index.js
+
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true

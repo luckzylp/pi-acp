@@ -78,14 +78,16 @@ npm install -g @earendil-works/pi-coding-agent
 
 #### Install from GitHub (recommended)
 
-This is the primary distribution channel. Install the repository straight from GitHub — the
-package's `prepare` script builds `dist/` during install, so no separate build step is needed:
+This is the primary distribution channel. Install the repository straight from GitHub:
 
 ```bash
 npm install -g github:luckzylp/pi-acp
 # or pin a tag/commit
 npm install -g github:luckzylp/pi-acp#<tag-or-sha>
 ```
+
+No build runs on your machine: npm does not install devDependencies for a global git install, so
+the built `dist/index.js` is committed to the repository and used as-is.
 
 Requirements: Node.js 22+, `pi` available on `PATH`, and git. To update later, run the same
 command again (npm caches git installs, so add `--force` if it reports the package is current).
@@ -288,6 +290,10 @@ npm run build
 npm run lint
 npm run test
 ```
+
+`dist/index.js` is committed: a global git install gets no devDependencies, so there is no bundler
+to build with. After changing `src/`, run `npm run build` and commit `dist/index.js` — CI fails when
+the committed bundle is stale.
 
 Project layout:
 

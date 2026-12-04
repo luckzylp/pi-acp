@@ -1,7 +1,10 @@
 node_modules
 .dist
 .dist-cache
-dist
+# The bundle is committed: `npm install -g github:...` does not install devDependencies,
+# so there is no bundler available to run `prepare` during a git install.
+dist/*
+!dist/index.js
 *.log
 
 # ESLint cache
