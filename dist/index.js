@@ -3135,7 +3135,7 @@ var PiAcpAgent = class {
       this.cleanupFailedNewSession(session.sessionId, state);
       throw maybeAuthRequiredError(err) ?? RequestError4.internalError({}, String(err?.message ?? err));
     }
-    const { configOptions, models, modes } = configuration;
+    const { configOptions, modes } = configuration;
     const startupInfoMode = getStartupInfoMode(params.cwd);
     const updateNotice = startupInfoMode === "off" ? null : buildUpdateNotice();
     const preludeText = this.protocolVersion === 2 || startupInfoMode === "off" ? "" : startupInfoMode === "notice" ? updateNotice ? updateNotice + "\n" : "" : buildStartupInfo({
@@ -3652,8 +3652,7 @@ ${JSON.stringify(stats, null, 2)}`;
       this.sessions.close(session.sessionId);
       throw err;
     }
-    const { configOptions, models, modes } = configuration;
-    const fileCommands = loadSlashCommands(params.cwd);
+    const { configOptions, modes } = configuration;
     if (this.protocolVersion === 1) this.sessions.closeAllExcept?.(session.sessionId);
     this.store.upsert({
       sessionId: params.sessionId,
@@ -3798,7 +3797,7 @@ ${JSON.stringify(stats, null, 2)}`;
       this.sessions.close(session.sessionId);
       throw err;
     }
-    const { configOptions, models, modes } = configuration;
+    const { configOptions, modes } = configuration;
     this.store.upsert({ sessionId: params.sessionId, cwd: params.cwd, sessionFile: stored.sessionFile });
     if (this.protocolVersion === 1) this.sessions.closeAllExcept?.(session.sessionId);
     this.publishAvailableCommands(session, params.cwd, getEnableSkillCommands(params.cwd));
@@ -3847,7 +3846,7 @@ ${JSON.stringify(stats, null, 2)}`;
       this.sessions.close(session.sessionId);
       throw err;
     }
-    const { configOptions, models, modes } = configuration;
+    const { configOptions, modes } = configuration;
     if (this.protocolVersion === 1) this.sessions.closeAllExcept?.(session.sessionId);
     this.publishAvailableCommands(session, cwd, getEnableSkillCommands(cwd));
     return { sessionId, configOptions, modes };

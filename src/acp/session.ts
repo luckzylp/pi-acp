@@ -19,7 +19,7 @@ import {
   type PiRpcEvent,
   type PiSessionStats
 } from '../pi-rpc/process.js'
-import { MCP_CONFIG_ENV, type McpBridge } from './mcp-bridge.js'
+import { type McpBridge } from './mcp-bridge.js'
 import type { PlanBridge } from './plan-bridge.js'
 import { buildExtensionSpawnParams } from './extension-spawn.js'
 import { planFromTodoArgs } from './translate/plan.js'

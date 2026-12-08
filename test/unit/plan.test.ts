@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { planFromTodoArgs } from '../../src/acp/translate/plan.js'
 import { createPlanBridge, disposePlanBridge, isPlanToolEnabled, PLAN_TOOL_SOURCE } from '../../src/acp/plan-bridge.js'
 import { buildExtensionSpawnParams } from '../../src/acp/extension-spawn.js'

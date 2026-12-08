@@ -1,7 +1,6 @@
 import {
   RequestError,
   type AuthenticateRequest,
-  type AuthenticateResponse,
   type CancelNotification,
   type CloseSessionRequest,
   type CloseSessionResponse,
@@ -486,7 +485,7 @@ export class PiAcpAgent {
       this.cleanupFailedNewSession(session.sessionId, state)
       throw maybeAuthRequiredError(err) ?? RequestError.internalError({}, String((err as Error)?.message ?? err))
     }
-    const { configOptions, models, modes } = configuration
+    const { configOptions, modes } = configuration
 
     const startupInfoMode = getStartupInfoMode(params.cwd)
 
@@ -1161,8 +1160,7 @@ export class PiAcpAgent {
       this.sessions.close(session.sessionId)
       throw err
     }
-    const { configOptions, models, modes } = configuration
-    const fileCommands = loadSlashCommands(params.cwd)
+    const { configOptions, modes } = configuration
 
     // Policy: within a single ACP connection (one Zed window), keep only one live pi subprocess.
     // (Tests sometimes stub out `this.sessions`, so guard the call.)
@@ -1342,7 +1340,7 @@ export class PiAcpAgent {
       throw err
     }
 
-    const { configOptions, models, modes } = configuration
+    const { configOptions, modes } = configuration
 
     this.store.upsert({ sessionId: params.sessionId, cwd: params.cwd, sessionFile: stored.sessionFile })
     if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
@@ -1411,7 +1409,7 @@ export class PiAcpAgent {
       throw err
     }
 
-    const { configOptions, models, modes } = configuration
+    const { configOptions, modes } = configuration
     if (this.protocolVersion === 1) (this.sessions as any).closeAllExcept?.(session.sessionId)
     this.publishAvailableCommands(session, cwd, getEnableSkillCommands(cwd))
 
