@@ -2736,7 +2736,7 @@ function normalizeAdditionalDirectories(input, cwd) {
 // package.json
 var package_default = {
   name: "pi-acp",
-  version: "0.4.0",
+  version: "0.4.1",
   description: "ACP adapter for pi coding agent",
   license: "MIT",
   author: "Sergii Kozak <svkozak@gmail.com>",
@@ -2782,7 +2782,7 @@ var package_default = {
     prepare: "node scripts/prepare.mjs"
   },
   dependencies: {
-    "@agentclientprotocol/sdk": "2.12.1",
+    "@agentclientprotocol/sdk": "2.13.0",
     "cross-spawn": "^7.0.6",
     zod: "^3.25.0"
   },

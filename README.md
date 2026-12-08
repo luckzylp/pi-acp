@@ -283,7 +283,7 @@ Loaded from:
 - `/status` – show adapter/protocol/model/thinking/context info without a model call, e.g.:
 
   ```
-  Adapter: pi-acp 0.4.0
+  Adapter: pi-acp 0.4.1
   ACP: v2
   Model: smitai/deepseek-flash
   Thinking: medium
