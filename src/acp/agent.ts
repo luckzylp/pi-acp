@@ -4,6 +4,7 @@ import {
   type CancelNotification,
   type CloseSessionRequest,
   type CloseSessionResponse,
+  type ContentBlock,
   type ForkSessionRequest,
   type ForkSessionResponse,
   type InitializeRequest,
@@ -33,7 +34,8 @@ import {
 } from '@agentclientprotocol/sdk/unstable'
 import type { AcpClientConnection } from './connection.js'
 import { getAuthMethods } from './auth.js'
-import { SessionManager, type PiAcpSession } from './session.js'
+import { toPromptError } from './prompt-error.js'
+import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
 import { SessionStore } from './session-store.js'
 import { createMcpBridge, disposeMcpBridge } from './mcp-bridge.js'
 import { createPlanBridge, disposePlanBridge, isPlanToolEnabled } from './plan-bridge.js'
@@ -56,13 +58,21 @@ import {
 import { promptToPiMessage, promptToSessionTitle } from './translate/prompt.js'
 import { loadSlashCommands, parseCommandArgs, toAvailableCommands } from './slash-commands.js'
 import { getAgentDir, getEnableSkillCommands, getStartupInfoMode } from './pi-settings.js'
-import { parseSkillCommand, SKILL_COMMAND_PREFIX, toAvailableCommandsFromPiGetCommands } from './pi-commands.js'
+import {
+  parseSkillCommand,
+  SKILL_COMMAND_PREFIX,
+  piCommandPath,
+  toAvailableCommandsFromPiGetCommands
+} from './pi-commands.js'
 import { maybeAuthRequiredError } from './auth-required.js'
 import { isAbsolute } from 'node:path'
 import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import type { AvailableCommand } from '@agentclientprotocol/sdk/unstable'
-import { join, dirname, basename } from 'node:path'
+import { join, dirname, basename, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
+import crossSpawn from 'cross-spawn'
+import { getPiCommand, shouldUseShellForPiCommand } from '../pi-rpc/command.js'
 import { normalizeAdditionalDirectories } from './workspace-roots.js'
 import { packageInfo } from '../package-info.js'
 
@@ -77,6 +87,15 @@ type AdvertisedModel = {
 }
 
 const MODEL_CONFIG_ID = 'model'
+
+// pi's terminal trims input before looking for a command; its RPC prompt and steer do not.
+function commandText(message: string): string {
+  const trimmed = message.trimStart()
+  return trimmed.startsWith('/') ? trimmed : message
+}
+
+/** session/new waits for the command list, so a stalled reply must not hang it. */
+const PI_COMMANDS_TIMEOUT_MS = 5_000
 
 /** Commands handled inside `prompt()` without starting a pi turn. */
 const BUILTIN_COMMAND_NAMES = new Set([
@@ -274,6 +293,12 @@ export class PiAcpAgent {
     }
   }
 
+  /** pi writes a session's file with its first reply; until then a new pi process can't resume it. */
+  private canRestart(sessionId: string): boolean {
+    const stored = this.findStoredSession(sessionId)
+    return stored !== null && existsSync(stored.sessionFile)
+  }
+
   private async restoreSession(
     sessionId: string,
     opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers']; additionalDirectories?: string[] }
@@ -283,7 +308,12 @@ export class PiAcpAgent {
     }
 
     const existing = this.sessions.maybeGet(sessionId)
-    if (existing) return existing
+    if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing
+    if (existing) {
+      // pi exited (e.g. it crashed); a fresh process picks the session up from its file.
+      this.sessions.close(sessionId)
+      opts ??= { cwd: existing.cwd, mcpServers: existing.mcpServers }
+    }
 
     const inFlight = this.restoringSessions.get(sessionId)
     if (inFlight) return inFlight
@@ -363,6 +393,9 @@ export class PiAcpAgent {
         supportsTerminalAuthMeta: (params as any)?.clientCapabilities?._meta?.['terminal-auth'] === true,
         clientSupportsTerminalAuth: (params as any)?.clientCapabilities?.auth?.terminal === true
       }),
+      // Advertises the `_session/steering` extension: clients may inject a message into the
+      // running turn instead of queueing a whole prompt behind it.
+      _meta: { steering: { supported: true } },
       agentCapabilities: {
         loadSession: true,
         mcpCapabilities: { http: true, sse: false },
@@ -430,8 +463,15 @@ export class PiAcpAgent {
     let availableModels: any = null
     let stateErr: unknown = null
     let availableModelsErr: unknown = null
+    // null when pi can't list its commands: startup info then falls back to the filesystem scan
+    // and the command list leaves out extension commands.
+    const piCommandsPromise =
+      typeof session.proc.getCommands === 'function'
+        ? session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS).catch(() => null)
+        : Promise.resolve(null)
 
     await Promise.all([
+      piCommandsPromise,
       session.proc
         .getState()
         .then(s => {
@@ -495,9 +535,13 @@ export class PiAcpAgent {
 
     const startupInfoMode = getStartupInfoMode(params.cwd)
 
-    // The update check shells out to `pi --version` and `npm view`, so it only runs
-    // when the client actually asked for startup info.
-    const updateNotice = startupInfoMode === 'off' ? null : buildUpdateNotice()
+    // Each probe blocks session/new, so skip `pi --version` when nothing will show it, and
+    // honour pi's own switches for its version check (`PI_SKIP_VERSION_CHECK`, `PI_OFFLINE`).
+    const checkForUpdates = isUpdateCheckEnabled()
+    const piVersion = startupInfoMode === 'off' || !checkForUpdates ? null : getInstalledPiVersion()
+    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null
+
+    const piCommands = await piCommandsPromise
 
     // ACP clients do not expect unsolicited agent messages, so the "startup info"
     // block is opt-in (`PI_ACP_STARTUP_INFO`). `quietStartup: true` in pi settings
@@ -513,6 +557,8 @@ export class PiAcpAgent {
           : buildStartupInfo({
               cwd: params.cwd,
               fileCommands,
+              piCommands,
+              piVersion,
               updateNotice,
               additionalDirectories
             })
@@ -552,7 +598,7 @@ export class PiAcpAgent {
     // Advertise slash commands (ACP: available_commands_update). Some clients
     // (e.g. Zed) ignore notifications for an unknown sessionId, so this runs
     // after the session/new response has been delivered.
-    this.publishAvailableCommands(session, params.cwd, enableSkillCommands)
+    this.publishAvailableCommands(session, params.cwd, enableSkillCommands, piCommands ?? undefined)
 
     return response
   }
@@ -574,12 +620,73 @@ export class PiAcpAgent {
     return BUILTIN_COMMAND_NAMES.has(cmd)
   }
 
+  async extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (method === '_session/steering') {
+      return this.steering(params)
+    }
+    throw RequestError.methodNotFound(method)
+  }
+
+  /**
+   * `_session/steering`: inject a message into the running turn. When nothing is running the
+   * host can either ask for a normal prompt (`promptRequired`) or let it start a new turn.
+   */
+  private async steering(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const sessionId = params.sessionId
+    if (typeof sessionId !== 'string' || !Array.isArray(params.prompt)) {
+      throw RequestError.invalidParams('sessionId and prompt are required')
+    }
+
+    const prompt = params.prompt as ContentBlock[]
+    const session = await this.restoreSession(sessionId)
+
+    if (session.isRunning) {
+      const { message, images } = promptToPiMessage(prompt)
+      try {
+        await session.steer(commandText(message), images)
+        return { outcome: 'injected' }
+      } catch {
+        return { outcome: 'failed' }
+      }
+    }
+
+    const meta = params._meta as { steering?: { idleBehavior?: unknown } } | undefined
+    if (meta?.steering?.idleBehavior === 'promptRequired') {
+      return { outcome: 'promptRequired', reason: 'noRunningTurn' }
+    }
+    if (session.isClosed) return { outcome: 'failed' }
+
+    // Idle: run it as an ordinary prompt. No prompt response is owed, so errors are shown as text.
+    void this.runPrompt({ sessionId, prompt }).catch(error =>
+      this.conn
+        .sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `Error: ${toPromptError(error).message}` }
+          }
+        })
+        .catch(() => {})
+    )
+    return { outcome: 'startedNewTurn', detached: true }
+  }
+
   async prompt(params: PromptRequest): Promise<PromptResponse> {
+    try {
+      return await this.runPrompt(params)
+    } catch (error) {
+      throw toPromptError(error)
+    }
+  }
+
+  private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
 
     const piMessage = promptToPiMessage(params.prompt)
     const images = piMessage.images
-    let message = piMessage.message
+    // A slash command typed after spaces is still a command for pi's terminal, but not for its
+    // RPC prompt, which passes the text through to the model verbatim.
+    let message = commandText(piMessage.message)
 
     // Skills use a `$` sigil (Codex convention) to stand apart from slash
     // commands. Translate back to pi's own `/skill:<name>` syntax, but only for
@@ -588,7 +695,7 @@ export class PiAcpAgent {
       const skill = parseSkillCommand(message)
       if (skill) {
         try {
-          const piCommands = await session.proc.getCommands()
+          const piCommands = await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS)
           const { raw } = toAvailableCommandsFromPiGetCommands(piCommands, {
             enableSkillCommands: true,
             includeExtensionCommands: true
@@ -1064,7 +1171,7 @@ export class PiAcpAgent {
       const space = trimmed.indexOf(' ')
       const commandName = space === -1 ? trimmed.slice(1) : trimmed.slice(1, space)
       try {
-        const piCommands = await session.proc.getCommands()
+        const piCommands = await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS)
         const { raw } = toAvailableCommandsFromPiGetCommands(piCommands, {
           enableSkillCommands: true,
           includeExtensionCommands: true
@@ -1080,18 +1187,12 @@ export class PiAcpAgent {
     }
 
     const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined)
-
-    // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
-    // unless we know this was a cancellation.
-    const stopReason: StopReason =
-      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
-
-    return { stopReason }
+    return { stopReason: result as StopReason }
   }
 
   async cancel(params: CancelNotification): Promise<void> {
     const session = this.sessions.maybeGet(params.sessionId)
-    if (!session) return
+    if (!session || session.isClosed) return
     await session.cancel()
   }
 
@@ -1182,6 +1283,9 @@ export class PiAcpAgent {
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
     const messages = Array.isArray(data?.messages) ? data.messages : []
+    // A toolResult message carries only the output; the call's arguments live on the assistant
+    // message's toolCall block with the same id. Keep them so replayed tool calls show what ran.
+    const toolInputs = new Map<string, unknown>()
 
     for (const m of messages) {
       const role = String(m?.role ?? '')
@@ -1200,6 +1304,11 @@ export class PiAcpAgent {
       }
 
       if (role === 'assistant') {
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === 'toolCall' && typeof block.id === 'string') {
+            toolInputs.set(block.id, block.arguments)
+          }
+        }
         const text = normalizePiAssistantText(m?.content)
         if (text) {
           await this.conn.sessionUpdate({
@@ -1215,6 +1324,7 @@ export class PiAcpAgent {
       if (role === 'toolResult') {
         const toolName = String((m as any)?.toolName ?? 'tool')
         const toolCallId = String((m as any)?.toolCallId ?? crypto.randomUUID())
+        const toolInput = toolInputs.get(toolCallId)
         const isError = Boolean((m as any)?.isError)
         const isBash = isBashTool(toolName)
 
@@ -1225,9 +1335,10 @@ export class PiAcpAgent {
             update: {
               sessionUpdate: 'tool_call',
               toolCallId,
-              title: bashCommand(m) ?? toolName,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
               kind: 'execute',
-              status: 'completed',
+              status: isError ? 'failed' : 'completed',
+              rawInput: toolInput ?? null,
               content: bashTerminalContent(toolCallId),
               _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
             }
@@ -1255,9 +1366,10 @@ export class PiAcpAgent {
             sessionUpdate: 'tool_call',
             toolCallId,
             title: toolName,
-            kind: toolName === 'read' ? 'read' : toolName === 'write' || toolName === 'edit' ? 'edit' : 'other',
-            status: 'completed',
-            rawInput: null,
+            kind: toToolKind(toolName),
+            status: isError ? 'failed' : 'completed',
+            locations: toToolCallLocations(toolName, toolInput, params.cwd),
+            rawInput: toolInput ?? null,
             rawOutput: m
           }
         })
@@ -1292,6 +1404,14 @@ export class PiAcpAgent {
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
+
+    // Stopping the running turn first lets the ACP prompt settle as `cancelled` instead of
+    // failing when its pi process disappears underneath it.
+    const live = this.sessions.maybeGet(params.sessionId)
+    if (live) await live.cancelForClose().catch(() => {})
+    this.sessions.close(params.sessionId)
+
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 
@@ -1438,7 +1558,12 @@ export class PiAcpAgent {
     return {}
   }
 
-  private publishAvailableCommands(session: PiAcpSession, cwd: string, enableSkillCommands: boolean): void {
+  private publishAvailableCommands(
+    session: PiAcpSession,
+    cwd: string,
+    enableSkillCommands: boolean,
+    preFetched?: unknown
+  ): void {
     // Identity check, not just presence: after a close + resume the id exists again
     // but points at a different session, and stale updates must not leak to it.
     const isActive = () => this.sessions.maybeGet(session.sessionId) === session
@@ -1450,33 +1575,38 @@ export class PiAcpAgent {
         if (!isActive()) return
 
         try {
-          const pi = (await session.proc.getCommands()) as any
+          const pi = (preFetched ?? (await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS))) as any
           if (!isActive()) return
           const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
             includeExtensionCommands: true
           })
 
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
+          // Sent from a timer after the response, so a client that already left must not crash pi-acp.
+          await this.conn
+            .sessionUpdate({
+              sessionId: session.sessionId,
+              update: {
+                sessionUpdate: 'available_commands_update',
+                availableCommands: mergeCommands(commands, builtinAvailableCommands())
+              }
+            })
+            .catch(() => {})
           return
         } catch {
           // fall back to file-based commands
         }
 
         if (!isActive()) return
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(loadSlashCommands(cwd)), builtinAvailableCommands())
-          }
-        })
+        await this.conn
+          .sessionUpdate({
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: mergeCommands(toAvailableCommands(loadSlashCommands(cwd)), builtinAvailableCommands())
+            }
+          })
+          .catch(() => {})
       })()
     }, 0)
   }
@@ -1688,20 +1818,13 @@ async function getModelState(
       }
     })())
 
-  const models: any[] = Array.isArray(data?.models) ? data.models : []
+  const models: PiModelRef[] = Array.isArray(data?.models) ? data.models : []
   availableModels = models
     .map(m => {
       const provider = String(m?.provider ?? '').trim()
       const id = String(m?.id ?? '').trim()
       if (!provider || !id) return null
-
-      const name = String(m?.name ?? '').trim() || id
-      return {
-        modelId: `${provider}/${id}`,
-        provider,
-        name,
-        description: null
-      } satisfies AdvertisedModel
+      return advertisedModel(provider, id, m?.name)
     })
     .filter(Boolean) as AdvertisedModel[]
 
@@ -1722,7 +1845,13 @@ async function getModelState(
   if (model && typeof model === 'object') {
     const provider = String((model as any).provider ?? '').trim()
     const id = String((model as any).id ?? '').trim()
-    if (provider && id) currentModelId = `${provider}/${id}`
+    if (provider && id) {
+      currentModelId = `${provider}/${id}`
+      // A catalog that lacks the model pi is actually running would offer no such option.
+      if (!availableModels.some(m => m.modelId === currentModelId)) {
+        availableModels.push(advertisedModel(provider, id, (model as any).name))
+      }
+    }
   }
 
   if (!availableModels.length && !currentModelId) return null
@@ -1758,36 +1887,63 @@ async function emitConfigOptionsUpdate(
   return configOptions
 }
 
+interface PiModelRef {
+  provider?: unknown
+  id?: unknown
+  name?: unknown
+}
+
+/**
+ * Clients may reject a model whose display name is blank or equal to its id (JetBrains IDEs
+ * drop the whole selector in that case), so always derive a distinct one.
+ */
+function advertisedModel(provider: string, id: string, rawName: unknown): AdvertisedModel {
+  const name = String(rawName ?? '').trim() || id
+  return {
+    modelId: `${provider}/${id}`,
+    provider,
+    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
+    description: null
+  }
+}
+
+/** Accepts the "provider/id" values we advertise, or a bare model id. */
 async function setSessionModel(proc: PiRpcProcess, requestedModelId: string): Promise<void> {
-  // Accept either:
-  //  - "provider/model" (preferred, matches how we advertise)
-  //  - "model" (fallback, resolve via available models)
-  let provider: string | null = null
-  let modelId: string | null = null
+  const requested = requestedModelId.trim()
 
-  if (requestedModelId.includes('/')) {
-    const [candidateProvider, ...rest] = requestedModelId.split('/')
-    provider = candidateProvider
-    modelId = rest.join('/')
-  } else {
-    modelId = requestedModelId
+  // Provider and model ids may both contain slashes, so match whole advertised values
+  // (trimmed as getModelState advertises them) instead of guessing where to split.
+  const key = (v: unknown) => String(v ?? '').trim()
+  const match = (models: Array<PiModelRef | null>): PiModelRef | undefined =>
+    models.find(m => m && `${key(m.provider)}/${key(m.id)}` === requested) ??
+    // A provider/model value must not resolve to another provider's model with the same id.
+    (requested.includes('/') ? undefined : models.find(m => m && key(m.id) === requested)) ??
+    undefined
+
+  let catalogError: unknown
+  let found: PiModelRef | undefined
+  try {
+    const data = (await proc.getAvailableModels()) as { models?: unknown } | null
+    found = match(Array.isArray(data?.models) ? (data.models as Array<PiModelRef | null>) : [])
+  } catch (err) {
+    catalogError = err
   }
 
-  if (!provider) {
-    const data = (await proc.getAvailableModels()) as any
-    const models: any[] = Array.isArray(data?.models) ? data.models : []
-    const found = models.find(m => String(m?.id) === modelId)
-    if (found) {
-      provider = String(found.provider)
-      modelId = String(found.id)
-    }
+  if (found) {
+    await proc.setModel(String(found.provider), String(found.id))
+    return
   }
 
-  if (!provider || !modelId) {
+  if (catalogError && !requested.includes('/')) throw catalogError
+
+  // Not advertised by pi. Split at the first slash so the rejection still comes
+  // from pi rather than from a guess made here.
+  const separator = requested.indexOf('/')
+  if (separator < 1 || separator === requested.length - 1) {
     throw RequestError.invalidParams(`Unknown modelId: ${requestedModelId}`)
   }
 
-  await proc.setModel(provider, modelId)
+  await proc.setModel(requested.slice(0, separator), requested.slice(separator + 1))
 }
 
 function isSemver(v: string): boolean {
@@ -1813,17 +1969,37 @@ function compareSemver(a: string, b: string): number {
   return 0
 }
 
-function buildUpdateNotice(): string | null {
+const PI_VERSION_TIMEOUT_MS = 2000
+
+/**
+ * Whether to look up the latest pi on npm during session/new. Uses pi's own switches for its
+ * version check, with pi's rules: any PI_SKIP_VERSION_CHECK, or PI_OFFLINE set to 1/true/yes.
+ */
+export function isUpdateCheckEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.PI_SKIP_VERSION_CHECK) return false
+  return !['1', 'true', 'yes'].includes(env.PI_OFFLINE?.toLowerCase() ?? '')
+}
+
+/** Version of the pi that sessions run (honoring PI_ACP_PI_COMMAND), or null if it can't be read. */
+function getInstalledPiVersion(): string | null {
+  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND)
+  // Windows cmd launchers need shell escaping, as in PiRpcProcess.spawn.
+  const run = shouldUseShellForPiCommand(cmd) ? crossSpawn.sync : spawnSync
+  try {
+    const res = run(cmd, ['--version'], { encoding: 'utf-8', timeout: PI_VERSION_TIMEOUT_MS })
+    if (res.status !== 0) return null
+    const version = (String(res.stdout ?? '').trim() || String(res.stderr ?? '').trim()).replace(/^v/i, '')
+    return version || null
+  } catch {
+    return null
+  }
+}
+
+function buildUpdateNotice(installed: string): string | null {
   // Best-effort update check against npm registry.
   // Important: keep it fast to not slow down session/new.
   try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
-
-    if (!installed || !isSemver(installed)) return null
+    if (!isSemver(installed)) return null
 
     const latestRes = spawnSync('npm', ['view', '@earendil-works/pi-coding-agent', 'version'], {
       encoding: 'utf-8',
@@ -1842,30 +2018,40 @@ function buildUpdateNotice(): string | null {
   }
 }
 
+/** Like pi: `.agents/skills` in cwd and each parent, up to the git root (or the filesystem root outside a repo). */
+function projectAgentsSkillDirs(cwd: string): string[] {
+  const ancestors: string[] = []
+  for (let dir = resolve(cwd); ; dir = dirname(dir)) {
+    ancestors.push(dir)
+    if (dirname(dir) === dir) break
+  }
+  const gitRoot = ancestors.findIndex(dir => existsSync(join(dir, '.git')))
+  const searched = gitRoot === -1 ? ancestors : ancestors.slice(0, gitRoot + 1)
+  return searched.map(dir => join(dir, '.agents', 'skills'))
+}
+
 function buildStartupInfo(opts: {
   cwd: string
   fileCommands: ReturnType<typeof loadSlashCommands>
+  /** pi's own command list, when it answered; its skills and prompts are merged in. */
+  piCommands?: unknown
+  piVersion: string | null
   updateNotice: string | null
   additionalDirectories?: string[]
 }): string {
   void opts.fileCommands
+  const piCommandInfo = toAvailableCommandsFromPiGetCommands(opts.piCommands, {
+    enableSkillCommands: true,
+    includeExtensionCommands: true
+  }).raw
 
   const md: string[] = []
 
-  // pi version header
-  try {
-    const piVersion = spawnSync('pi', ['--version'], { encoding: 'utf-8' })
-    const installed = (String(piVersion.stdout ?? '').trim() || String(piVersion.stderr ?? '').trim()).replace(
-      /^v/i,
-      ''
-    )
-    if (installed) {
-      md.push(`pi v${installed}`)
-      md.push('---')
-      md.push('')
-    }
-  } catch {
-    // ignore
+  // pi version header (already probed once for session/new).
+  if (opts.piVersion) {
+    md.push(`pi v${opts.piVersion}`)
+    md.push('---')
+    md.push('')
   }
 
   const addSection = (title: string, items: string[]) => {
@@ -1943,29 +2129,44 @@ function buildStartupInfo(opts: {
   pushSkillFromRoot(globalSkillsDir)
 
   // Also support ~/.agents/skills (pi skill discovery)
-  const legacyAgentsSkillsDir = join(process.env.HOME ?? '', '.agents', 'skills')
+  const legacyAgentsSkillsDir = join(homedir(), '.agents', 'skills')
   pushSkillFromRoot(legacyAgentsSkillsDir)
 
   // Project skills (.pi/skills)
   const projectSkillsDir = join(opts.cwd, '.pi', 'skills')
   pushSkillFromRoot(projectSkillsDir)
 
+  // .agents/skills from cwd up to the git root, like pi.
+  for (const dir of projectAgentsSkillDirs(opts.cwd)) {
+    if (dir !== legacyAgentsSkillsDir) pushSkillFromRoot(dir)
+  }
+
+  // pi reports the skills it actually loaded (trust, settings and packages already applied),
+  // so merge its list in on top of the filesystem scan instead of replacing it.
+  for (const command of piCommandInfo) {
+    if (command.source !== 'skill') continue
+    skillsItems.push(piCommandPath(command) ?? String(command.name ?? ''))
+  }
+
   addSection('Skills', skillsItems)
 
   // Prompts
   const promptsItems: string[] = []
-  const promptsDir = join(process.env.HOME ?? '', '.pi', 'agent', 'prompts')
+  const promptsDir = join(getAgentDir(), 'prompts')
   try {
     const prompts = readdirSync(promptsDir).filter(f => f.endsWith('.md'))
     for (const f of prompts) promptsItems.push(`/${basename(f, '.md')}`)
   } catch {
     // ignore
   }
+  for (const command of piCommandInfo) {
+    if (command.source === 'prompt' && typeof command.name === 'string') promptsItems.push(`/${command.name}`)
+  }
   addSection('Prompts', promptsItems)
 
   // Extensions
   const extItems: string[] = []
-  const extDir = join(process.env.HOME ?? '', '.pi', 'agent', 'extensions')
+  const extDir = join(getAgentDir(), 'extensions')
   try {
     const exts = readdirSync(extDir).filter(f => f.endsWith('.ts') || f.endsWith('.js'))
     for (const f of exts) extItems.push(join(extDir, f))

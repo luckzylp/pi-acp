@@ -11,6 +11,9 @@ function withoutMessageId(update: any): any {
   return rest
 }
 
+/** Streaming deltas are coalesced; wait out the flush window before asserting on chunks. */
+const afterDeltaWindow = () => new Promise(r => setTimeout(r, 270))
+
 test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
   const conn = new FakeAgentSideConnection()
   const proc = new FakePiRpcProcess()
@@ -391,7 +394,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
     fileCommands: []
   })
 
-  proc.emit({ type: 'auto_retry_end' } as any)
+  proc.emit({ type: 'auto_retry_end', success: true } as any)
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -439,7 +442,7 @@ test('PiAcpSession: emits agent_message_chunk for auto_compaction_end', async ()
     fileCommands: []
   })
 
-  proc.emit({ type: 'auto_compaction_end' } as any)
+  proc.emit({ type: 'auto_compaction_end', result: { summary: 'done' } } as any)
 
   await new Promise(r => setTimeout(r, 0))
 
@@ -470,7 +473,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
   proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000 } as any)
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'after' } })
 
-  await new Promise(r => setTimeout(r, 0))
+  await afterDeltaWindow()
 
   assert.deepEqual(
     conn.updates.map(u => withoutMessageId(u.update)),
@@ -514,7 +517,24 @@ test('PiAcpSession: emits streamed tool locations from pi path args', async () =
 
   assert.equal(conn.updates.length, 1)
   assert.equal(conn.updates[0]!.update.sessionUpdate, 'tool_call')
-  assert.deepEqual((conn.updates[0]!.update as any).locations, [{ path: '/tmp/test.txt' }])
+  // A partial path would put the client's file links on a truncated location.
+  assert.equal((conn.updates[0]!.update as any).locations, undefined)
+
+  proc.emit({
+    type: 'message_update',
+    assistantMessageEvent: {
+      type: 'toolcall_end',
+      toolCall: {
+        id: 't1',
+        name: 'write',
+        arguments: { path: '/tmp/test.txt', content: 'hello' }
+      }
+    }
+  })
+
+  await new Promise(r => setTimeout(r, 0))
+
+  assert.deepEqual((conn.updates[1]!.update as any).locations, [{ path: '/tmp/test.txt' }])
 })
 
 test('PiAcpSession: emits edit tool line when oldText matches uniquely', async () => {

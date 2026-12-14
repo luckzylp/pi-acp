@@ -15,10 +15,14 @@ test('toAvailableCommandsFromPiGetCommands: hides extension commands by default 
     ]
   }
 
+  // pi doesn't report which commands take arguments, so every command advertises the hint;
+  // without it Zed sends the command before the user can type any.
+  const argsHint = { hint: 'optional arguments' }
+
   const all = toAvailableCommandsFromPiGetCommands(data, { enableSkillCommands: true }).commands
   assert.deepEqual(all, [
-    { name: '$foo', description: 'Foo' },
-    { name: 'y', description: '(prompt:project)' }
+    { name: '$foo', description: 'Foo', input: argsHint },
+    { name: 'y', description: '(prompt:project)', input: argsHint }
   ])
 
   const includeExt = toAvailableCommandsFromPiGetCommands(data, {
@@ -26,13 +30,13 @@ test('toAvailableCommandsFromPiGetCommands: hides extension commands by default 
     includeExtensionCommands: true
   }).commands
   assert.deepEqual(includeExt, [
-    { name: 'x', description: 'X' },
-    { name: '$foo', description: 'Foo' },
-    { name: 'y', description: '(prompt:project)' }
+    { name: 'x', description: 'X', input: argsHint },
+    { name: '$foo', description: 'Foo', input: argsHint },
+    { name: 'y', description: '(prompt:project)', input: argsHint }
   ])
 
   const noSkills = toAvailableCommandsFromPiGetCommands(data, { enableSkillCommands: false }).commands
-  assert.deepEqual(noSkills, [{ name: 'y', description: '(prompt:project)' }])
+  assert.deepEqual(noSkills, [{ name: 'y', description: '(prompt:project)', input: argsHint }])
 })
 
 test('toSkillCommandName: only skill commands get the $ sigil', () => {

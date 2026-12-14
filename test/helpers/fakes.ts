@@ -7,11 +7,16 @@ type SessionUpdateMsg = SessionNotification
 export class FakeAgentSideConnection {
   readonly updates: SessionUpdateMsg[] = []
   readonly permissionRequests: unknown[] = []
+  /** Simulates slow ACP delivery so delta batching under backpressure is observable. */
+  sessionUpdateDelayMs = 0
   nextPermissionResponse: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } } = {
     outcome: { outcome: 'selected', optionId: 'allow' }
   }
 
   async sessionUpdate(msg: SessionUpdateMsg): Promise<void> {
+    if (this.sessionUpdateDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, this.sessionUpdateDelayMs))
+    }
     this.updates.push(msg)
   }
 
@@ -25,12 +30,18 @@ export class FakeAgentSideConnection {
 
 export class FakePiRpcProcess {
   private handlers: Array<(ev: PiRpcEvent) => void> = []
+  protected exitHandlers: Array<(error: Error) => void> = []
 
   // spies
   readonly prompts: Array<{ message: string; attachments: unknown[] }> = []
+  readonly steers: Array<{ message: string; attachments: unknown[] }> = []
   readonly extensionUiResponses: unknown[] = []
   abortCount = 0
+  clearQueueCount = 0
   getSessionStatsCount = 0
+
+  /** What `prompt()` reports back to the session; pi omits it for plain prompts. */
+  promptDisposition: 'started' | 'queued' | 'handled' | undefined = undefined
 
   sessionStats: PiSessionStats = {}
   commands: unknown = { commands: [] }
@@ -44,12 +55,37 @@ export class FakePiRpcProcess {
     }
   }
 
+  onExit(handler: (error: Error) => void): () => void {
+    this.exitHandlers.push(handler)
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter(h => h !== handler)
+    }
+  }
+
+  /** Simulate pi's process going away. */
+  exit(error: Error = new Error('pi process exited')): void {
+    for (const h of this.exitHandlers) h(error)
+  }
+
   emit(ev: PiRpcEvent) {
     for (const h of this.handlers) h(ev)
   }
 
-  async prompt(message: string, attachments: unknown[] = []): Promise<void> {
+  async prompt(message: string, attachments: unknown[] = []): Promise<'started' | 'queued' | 'handled' | undefined> {
     this.prompts.push({ message, attachments })
+    return this.promptDisposition
+  }
+
+  /** When set, `steer()` rejects with this error. */
+  steerError: unknown = null
+
+  async steer(message: string, attachments: unknown[] = []): Promise<void> {
+    if (this.steerError) throw this.steerError
+    this.steers.push({ message, attachments })
+  }
+
+  async clearQueue(): Promise<void> {
+    this.clearQueueCount += 1
   }
 
   async abort(): Promise<void> {

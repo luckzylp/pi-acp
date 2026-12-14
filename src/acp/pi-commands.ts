@@ -6,6 +6,14 @@ export type PiRpcCommandInfo = {
   source?: unknown
   location?: unknown
   path?: unknown
+  sourceInfo?: { path?: unknown } | null
+}
+
+/** File that defines a command, when pi names a real one (`builtin:`/`<…>` name a source, not a file). */
+export function piCommandPath(command: PiRpcCommandInfo): string | null {
+  const raw = typeof command.path === 'string' ? command.path : command.sourceInfo?.path
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  return /^(builtin:|<)/.test(raw) ? null : raw
 }
 
 /** pi namespaces skill commands as `skill:<name>`. */
@@ -80,7 +88,10 @@ export function toAvailableCommandsFromPiGetCommands(
 
     out.push({
       name: toSkillCommandName(name),
-      description: desc || describeFallback(c)
+      description: desc || describeFallback(c),
+      // pi doesn't report which commands take arguments. Without an input, Zed sends the command
+      // as soon as it is picked, leaving no chance to type any.
+      input: { hint: 'optional arguments' }
     })
   }
 

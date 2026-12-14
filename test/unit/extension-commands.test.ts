@@ -102,6 +102,9 @@ test('PiAcpAgent: non-extension slash commands keep the normal prompt lifecycle'
     prompt: [{ type: 'text', text: '/review now' }]
   } as any)
 
+  // Let the prompt reach the pi turn before its events arrive; a settled run must not
+  // retroactively complete a turn that had not started.
+  await new Promise(resolve => setImmediate(resolve))
   proc.emit({ type: 'agent_start' })
   proc.emit({ type: 'agent_end' })
   proc.emit({ type: 'agent_settled' })

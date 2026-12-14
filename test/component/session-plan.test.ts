@@ -59,7 +59,8 @@ test('PiAcpSession: reuses one messageId per assistant message and rotates it', 
 
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'a' } })
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'b' } })
-  await new Promise(r => setTimeout(r, 0))
+  // Streaming deltas are coalesced; wait out the flush window before reading both chunks.
+  await new Promise(r => setTimeout(r, 270))
 
   const first = (conn.updates[0]!.update as any).messageId
   const second = (conn.updates[1]!.update as any).messageId
@@ -68,7 +69,7 @@ test('PiAcpSession: reuses one messageId per assistant message and rotates it', 
 
   proc.emit({ type: 'message_end', message: { role: 'assistant', content: [] } })
   proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'c' } })
-  await new Promise(r => setTimeout(r, 0))
+  await new Promise(r => setTimeout(r, 270))
 
   const third = (conn.updates[2]!.update as any).messageId
   assert.equal(typeof third, 'string')

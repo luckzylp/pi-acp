@@ -52,7 +52,8 @@ test('PiAcpAgent: prompt auto-restores a missing session from SessionStore', asy
   ;(PiRpcProcess as any).spawn = async (params: any) => {
     spawnCalls.push(params)
     return {
-      onEvent: () => () => {}
+      onEvent: () => () => {},
+      onExit: () => () => {}
     } as any
   }
 
@@ -145,6 +146,7 @@ test('PiAcpAgent: setSessionConfigOption auto-restores via pi session discovery 
     spawnCalls.push(params)
     return {
       onEvent: () => () => {},
+      onExit: () => () => {},
       getAvailableThinkingLevels: async () => ['medium'],
       getAvailableModels: async () => ({
         models: [
@@ -225,7 +227,8 @@ test('PiAcpAgent: cancel ignores stale session IDs without spawning a restore pr
   ;(PiRpcProcess as any).spawn = async (params: any) => {
     spawnCalls.push(params)
     return {
-      onEvent: () => () => {}
+      onEvent: () => () => {},
+      onExit: () => () => {}
     } as any
   }
 

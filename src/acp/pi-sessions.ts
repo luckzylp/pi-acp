@@ -1,7 +1,7 @@
-import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { readdirSync, readFileSync, statSync, openSync, readSync, closeSync, existsSync, type Stats } from 'node:fs'
 import { join, resolve, isAbsolute } from 'node:path'
 import { promptToSessionTitle } from './translate/prompt.js'
+import { expandHome, getAgentDir } from './pi-settings.js'
 
 export type PiSessionListItem = {
   sessionId: string
@@ -14,12 +14,6 @@ export type PiSessionListItem = {
 const DEFAULT_TAIL_BYTES = 256 * 1024
 const DEFAULT_HEAD_BYTES = 64 * 1024
 
-function getPiAgentDir(): string {
-  // pi supports overriding config dir via PI_CODING_AGENT_DIR.
-  // See pi README.
-  return process.env.PI_CODING_AGENT_DIR ? resolve(process.env.PI_CODING_AGENT_DIR) : join(homedir(), '.pi', 'agent')
-}
-
 function readSessionDirFromSettings(agentDir: string): string | null {
   const settingsPath = join(agentDir, 'settings.json')
   try {
@@ -31,14 +25,16 @@ function readSessionDirFromSettings(agentDir: string): string | null {
     const sessionDir = (data as Record<string, unknown>).sessionDir
     if (typeof sessionDir !== 'string' || !sessionDir.trim()) return null
 
-    return isAbsolute(sessionDir) ? sessionDir : resolve(agentDir, sessionDir)
+    // Clients pass env values without shell expansion, so `~/…` reaches us verbatim.
+    const dir = expandHome(sessionDir)
+    return isAbsolute(dir) ? dir : resolve(agentDir, dir)
   } catch {
     return null
   }
 }
 
 export function getPiSessionsDir(): string {
-  const agentDir = getPiAgentDir()
+  const agentDir = getAgentDir()
   return readSessionDirFromSettings(agentDir) ?? join(agentDir, 'sessions')
 }
 
@@ -270,13 +266,69 @@ function pickFallbackTitleFromHead(path: string): string | null {
   return null
 }
 
+/** Throws on I/O errors so the session list does not cache a failed read. */
+function readTitle(path: string, tail: string): string | null {
+  const name = pickTitleFromTail(tail) ?? scanSessionInfoNameFromFile(path)
+  return name || pickFallbackTitleFromHead(path)
+}
+
 export function readPiSessionTitle(path: string, tail?: string): string | null {
   try {
-    const name = pickTitleFromTail(tail ?? readTail(path)) ?? scanSessionInfoNameFromFile(path)
-    return name || pickFallbackTitleFromHead(path)
+    return readTitle(path, tail ?? readTail(path))
   } catch {
     return null
   }
+}
+
+type SessionListRead = { item: PiSessionListItem | null; complete: boolean }
+
+/** `undefined` when the header could not be read; `complete: false` when the tail or title could not. */
+function readSessionListItem(
+  file: string,
+  st: Stats,
+  previous: PiSessionListItem | null | undefined
+): SessionListRead | undefined {
+  let header: { sessionId: string; cwd: string } | null
+  try {
+    const first = readFirstLine(file)
+    header = first ? parseSessionHeader(first) : null
+  } catch {
+    return undefined
+  }
+  if (!header) return { item: null, complete: true }
+
+  const item: PiSessionListItem = {
+    sessionId: header.sessionId,
+    cwd: header.cwd,
+    title: null,
+    updatedAt: st.mtime.toISOString(),
+    sessionFile: file
+  }
+  try {
+    const tail = readTail(file)
+    item.updatedAt = pickUpdatedAtFromTail(tail) ?? item.updatedAt
+    item.title = readTitle(file, tail)
+    return { item, complete: true }
+  } catch {
+    // Still list the session, and read it again next time.
+    return { item: { ...item, title: previous?.title ?? null }, complete: false }
+  }
+}
+
+type CachedSessionListItem = {
+  ino: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  item: PiSessionListItem | null
+}
+
+let listCache = new Map<string, CachedSessionListItem>()
+
+function isUnchanged(cached: CachedSessionListItem, st: Stats): boolean {
+  return (
+    cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size
+  )
 }
 
 export function listPiSessions(): PiSessionListItem[] {
@@ -284,42 +336,35 @@ export function listPiSessions(): PiSessionListItem[] {
   const files: string[] = []
   walkJsonlFiles(sessionsDir, files)
 
+  const nextCache = new Map<string, CachedSessionListItem>()
   const items: PiSessionListItem[] = []
 
   for (const file of files) {
-    const first = readFirstLine(file)
-    if (!first) continue
-    const header = parseSessionHeader(first)
-    if (!header) continue
-
-    let updatedAt: string | null = null
-
-    let title: string | null = null
+    let st: Stats
     try {
-      const tail = readTail(file)
-      title = readPiSessionTitle(file, tail)
-      updatedAt = pickUpdatedAtFromTail(tail)
+      st = statSync(file)
     } catch {
-      // ignore
+      continue
     }
 
-    // Fallback for updatedAt when we couldn't parse timestamps from tail.
-    if (!updatedAt) {
-      try {
-        updatedAt = statSync(file).mtime.toISOString()
-      } catch {
-        updatedAt = null
-      }
+    const hit = listCache.get(file)
+    if (hit && isUnchanged(hit, st)) {
+      nextCache.set(file, hit)
+      if (hit.item) items.push(hit.item)
+      continue
     }
 
-    items.push({
-      sessionId: header.sessionId,
-      cwd: header.cwd,
-      title,
-      updatedAt,
-      sessionFile: file
-    })
+    const read = readSessionListItem(file, st, hit?.item)
+    if (!read) continue
+    if (read.complete) {
+      nextCache.set(file, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item: read.item })
+    } else if (hit) {
+      // Keep the stale entry for its title; its key no longer matches, so the next call retries.
+      nextCache.set(file, hit)
+    }
+    if (read.item) items.push(read.item)
   }
+  listCache = nextCache
 
   // Sort most recent first.
   items.sort((a, b) => {

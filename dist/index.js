@@ -9,7 +9,7 @@ import { agent as createAgentApp } from "@agentclientprotocol/sdk/unstable";
 
 // src/acp/agent.ts
 import {
-  RequestError as RequestError4
+  RequestError as RequestError5
 } from "@agentclientprotocol/sdk/unstable";
 
 // src/acp/auth.ts
@@ -47,9 +47,44 @@ function terminalAuthLaunchSpec(argv = process.argv) {
   return { command: process.execPath || argv0, args: ["--terminal-login"] };
 }
 
+// src/acp/prompt-error.ts
+import { RequestError } from "@agentclientprotocol/sdk";
+var FALLBACK = "The agent could not complete the request. No error details were provided.";
+var AUTH_FAILURE_PATTERNS = [
+  /\b401\b|\bunauthorized\b|\bauthentication(?:_error|\s+(?:failed|required))\b/i,
+  /\b(?:invalid|incorrect|expired|missing|revoked)\s+(?:api[ _-]?key|(?:(?:authentication|access|refresh|auth)\s+)?token|credentials?)\b/i,
+  /\b(?:api[ _-]?key|token|credentials?)\s+(?:(?:is|has|was)\s+)?(?:invalid|incorrect|expired|missing|revoked|required|not (?:valid|found|configured|set|provided))\b/i,
+  /\bno\s+(?:api[ _-]?key|credentials?)\b/i
+];
+function messageOf(value) {
+  if (typeof value === "string") return value.trim() || void 0;
+  if (value && typeof value === "object" && "message" in value && typeof value.message === "string") {
+    return value.message.trim() || void 0;
+  }
+  return void 0;
+}
+function toPromptError(error) {
+  if (error instanceof RequestError) return error;
+  let message = messageOf(error) ?? FALLBACK;
+  const match = message.match(/^(?:(?<status>\d{3}):?\s+)?(?<body>\{[\s\S]*\})$/);
+  if (match?.groups) {
+    const { status, body } = match.groups;
+    try {
+      const parsed = JSON.parse(body);
+      const nested = parsed && typeof parsed === "object" && "error" in parsed ? parsed.error : void 0;
+      message = `${status ? `${status}: ` : ""}${messageOf(nested) ?? messageOf(parsed) ?? FALLBACK}`;
+    } catch {
+    }
+  }
+  const authRequired = AUTH_FAILURE_PATTERNS.some((pattern) => pattern.test(message));
+  message = message.length > 4e3 ? `${message.slice(0, 4e3)}...` : message;
+  if (authRequired) return RequestError.authRequired({ authMethods: getAuthMethods() }, message);
+  return RequestError.internalError(void 0, message);
+}
+
 // src/acp/session.ts
-import { RequestError as RequestError2 } from "@agentclientprotocol/sdk/unstable";
-import { readFileSync as readFileSync3 } from "fs";
+import { RequestError as RequestError3 } from "@agentclientprotocol/sdk/unstable";
+import { readFileSync as readFileSync4 } from "fs";
 import { isAbsolute, resolve as resolvePath } from "path";
 
 // src/pi-rpc/process.ts
@@ -58,6 +93,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import * as readline from "readline";
+import { StringDecoder } from "string_decoder";
 import crossSpawn from "cross-spawn";
 
 // src/pi-rpc/command.ts
@@ -91,6 +127,22 @@ var ANSI_ESCAPE_REGEX = new RegExp(
   `[${ESC}${CSI}][[\\]()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]`,
   "g"
 );
+var STDERR_TAIL_LINES = 10;
+var STDERR_DRAIN_TIMEOUT_MS = 250;
+var delay = (ms) => new Promise((resolve5) => setTimeout(resolve5, ms));
+var stderrErrorsIgnored = false;
+function writeStderr(text) {
+  if (!stderrErrorsIgnored) {
+    process.stderr.on("error", () => {
+    });
+    stderrErrorsIgnored = true;
+  }
+  if (process.stderr.destroyed || !process.stderr.writable) return;
+  try {
+    process.stderr.write(text);
+  } catch {
+  }
+}
 function stripAnsi(s) {
   return s.replace(ANSI_ESCAPE_REGEX, "");
 }
@@ -115,18 +167,41 @@ var PiRpcProcess = class _PiRpcProcess {
   child;
   pending = /* @__PURE__ */ new Map();
   eventHandlers = [];
+  // Events pi sends before anyone listens, e.g. extension messages from session_start during the
+  // startup handshake. The first listener receives them, in order, before any later event.
+  earlyEvents = [];
   preludeLines = [];
+  stderrTail = [];
+  terminalError = null;
+  exitHandlers = [];
   constructor(child) {
     this.child = child;
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on("line", (line) => {
-      if (!line.trim()) return;
+    const stderrTag = `[pi ${child.pid ?? "?"}]`;
+    const stderrLines = readline.createInterface({ input: child.stderr });
+    stderrLines.on("line", (line) => {
+      const cleaned = stripAnsi(line).trimEnd();
+      if (!cleaned) return;
+      writeStderr(`${stderrTag} ${cleaned}
+`);
+      this.stderrTail.push(cleaned);
+      if (this.stderrTail.length > STDERR_TAIL_LINES) this.stderrTail.shift();
+    });
+    const stderrDrained = new Promise((resolve5) => stderrLines.once("close", resolve5));
+    const decoder = new StringDecoder("utf8");
+    let partial = [];
+    const onLine = (line) => {
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      if (this.terminalError || !line.trim()) return;
       let msg;
       try {
         msg = JSON.parse(line);
       } catch {
         const cleaned = stripAnsi(String(line)).trimEnd();
-        if (cleaned) this.preludeLines.push(cleaned);
+        if (cleaned) {
+          this.preludeLines.push(cleaned);
+          writeStderr(`${stderrTag} ${cleaned}
+`);
+        }
         return;
       }
       if (msg?.type === "response") {
@@ -134,17 +209,54 @@ var PiRpcProcess = class _PiRpcProcess {
         if (id !== void 0) this.pending.get(id)?.resolve(msg);
         return;
       }
+      if (this.earlyEvents) {
+        this.earlyEvents.push(msg);
+        return;
+      }
       for (const h of this.eventHandlers) h(msg);
+    };
+    const takeLine = (tail) => {
+      partial.push(tail);
+      const line = partial.join("");
+      partial = [];
+      return line;
+    };
+    child.stdout.on("data", (chunk) => {
+      const text = decoder.write(chunk);
+      let start = 0;
+      let nl;
+      while ((nl = text.indexOf("\n", start)) !== -1) {
+        onLine(takeLine(text.slice(start, nl)));
+        start = nl + 1;
+      }
+      if (start < text.length) partial.push(text.slice(start));
     });
+    child.stdout.on("end", () => {
+      const line = takeLine(decoder.end());
+      if (line) onLine(line);
+    });
+    let exitReason;
+    let stdinError;
+    let finishing = false;
+    const finishWithStderrTail = () => {
+      if (finishing) return;
+      finishing = true;
+      void Promise.race([stderrDrained, delay(STDERR_DRAIN_TIMEOUT_MS)]).then(() => {
+        const reason = exitReason ?? stdinError?.message ?? "pi process exited";
+        const tail = this.stderrTail.length ? `:
+${this.stderrTail.join("\n")}` : "";
+        this.finish(new Error(`${reason}${tail}`, { cause: stdinError }));
+      });
+    };
     child.on("exit", (code, signal) => {
-      const err = new Error(`pi process exited (code=${code}, signal=${signal})`);
-      for (const [, p] of this.pending) p.reject(err);
-      this.pending.clear();
+      exitReason = `pi process exited (code=${code}, signal=${signal})`;
+      finishWithStderrTail();
     });
-    child.on("error", (err) => {
-      for (const [, p] of this.pending) p.reject(err);
-      this.pending.clear();
+    child.stdin.on("error", (err) => {
+      stdinError = err;
+      finishWithStderrTail();
     });
+    child.on("error", (err) => this.finish(err));
   }
   static async spawn(params) {
     const cmd = getPiCommand(params.piCommand);
@@ -175,10 +287,10 @@ var PiRpcProcess = class _PiRpcProcess {
     child.on("exit", removeTempDirs);
     child.on("error", removeTempDirs);
     try {
-      await new Promise((resolve4, reject) => {
+      await new Promise((resolve5, reject) => {
         const onSpawn = () => {
           cleanup();
-          resolve4();
+          resolve5();
         };
         const onError = (err) => {
           cleanup();
@@ -205,8 +317,6 @@ var PiRpcProcess = class _PiRpcProcess {
       }
       throw new PiRpcSpawnError(`Could not start pi (command: ${cmd}).`, { code, cause: e });
     }
-    child.stderr.on("data", () => {
-    });
     const proc = new _PiRpcProcess(child);
     try {
       const state = await proc.getState();
@@ -222,11 +332,35 @@ var PiRpcProcess = class _PiRpcProcess {
   }
   onEvent(handler) {
     this.eventHandlers.push(handler);
+    if (this.eventHandlers.length === 1 && this.earlyEvents) {
+      queueMicrotask(() => {
+        const early = this.earlyEvents ?? [];
+        this.earlyEvents = null;
+        for (const ev of early) for (const h of this.eventHandlers) h(ev);
+      });
+    }
     return () => {
       this.eventHandlers = this.eventHandlers.filter((h) => h !== handler);
     };
   }
+  onExit(handler) {
+    if (this.terminalError) handler(this.terminalError);
+    else this.exitHandlers.push(handler);
+    return () => {
+      this.exitHandlers = this.exitHandlers.filter((h) => h !== handler);
+    };
+  }
+  finish(error) {
+    if (this.terminalError) return;
+    this.terminalError = error;
+    for (const pending of this.pending.values()) pending.reject(error);
+    this.pending.clear();
+    for (const handler of this.exitHandlers) handler(error);
+    this.exitHandlers = [];
+    this.eventHandlers = [];
+  }
   dispose(signal = "SIGTERM") {
+    this.finish(new Error("pi process disposed"));
     if (this.child.killed) return;
     try {
       this.child.kill(signal);
@@ -244,6 +378,17 @@ var PiRpcProcess = class _PiRpcProcess {
   async prompt(message, images = []) {
     const res = await this.request({ type: "prompt", message, images });
     if (!res.success) throw new Error(`pi prompt failed: ${res.error ?? JSON.stringify(res.data)}`);
+    const disposition = res.data && typeof res.data === "object" && "disposition" in res.data ? res.data.disposition : void 0;
+    return disposition === "started" || disposition === "queued" || disposition === "handled" ? disposition : void 0;
+  }
+  async steer(message, images = []) {
+    const res = await this.request({ type: "steer", message, images });
+    if (!res.success) throw new Error(`pi steer failed: ${res.error ?? JSON.stringify(res.data)}`);
+  }
+  /** Remove queued steering and follow-up messages that pi has not delivered yet. */
+  async clearQueue() {
+    const res = await this.request({ type: "clear_queue" });
+    if (!res.success) throw new Error(`pi clear_queue failed: ${res.error ?? JSON.stringify(res.data)}`);
   }
   async abort() {
     const res = await this.request({ type: "abort" });
@@ -326,8 +471,8 @@ var PiRpcProcess = class _PiRpcProcess {
     if (!res.success) throw new Error(`pi get_messages failed: ${res.error ?? JSON.stringify(res.data)}`);
     return res.data;
   }
-  async getCommands() {
-    const res = await this.request({ type: "get_commands" });
+  async getCommands(timeoutMs) {
+    const res = await this.request({ type: "get_commands" }, { timeoutMs });
     if (!res.success) throw new Error(`pi get_commands failed: ${res.error ?? JSON.stringify(res.data)}`);
     return res.data;
   }
@@ -341,7 +486,7 @@ var PiRpcProcess = class _PiRpcProcess {
     const timeoutMs = opts?.timeoutMs;
     const line = `${JSON.stringify(withId)}
 `;
-    return new Promise((resolve4, reject) => {
+    return new Promise((resolve5, reject) => {
       let timer;
       const drop = () => {
         if (timer !== void 0) {
@@ -353,7 +498,7 @@ var PiRpcProcess = class _PiRpcProcess {
       this.pending.set(id, {
         resolve: (res) => {
           drop();
-          resolve4(res);
+          resolve5(res);
         },
         reject: (error) => {
           drop();
@@ -375,14 +520,15 @@ var PiRpcProcess = class _PiRpcProcess {
     });
   }
   writeLine(line) {
-    return new Promise((resolve4, reject) => {
+    if (this.terminalError) return Promise.reject(this.terminalError);
+    return new Promise((resolve5, reject) => {
       try {
         this.child.stdin.write(line, (error) => {
           if (error) {
             reject(error);
             return;
           }
-          resolve4();
+          resolve5();
         });
       } catch (error) {
         reject(error);
@@ -490,7 +636,7 @@ function toPriority(value) {
 }
 
 // src/acp/auth-required.ts
-import { RequestError } from "@agentclientprotocol/sdk/unstable";
+import { RequestError as RequestError2 } from "@agentclientprotocol/sdk/unstable";
 function maybeAuthRequiredError(err) {
   const msg = String(err?.message ?? err ?? "");
   const s = msg.toLowerCase();
@@ -509,7 +655,7 @@ function maybeAuthRequiredError(err) {
   ];
   const hit = patterns.some((p) => s.includes(p));
   if (!hit) return null;
-  return RequestError.authRequired(
+  return RequestError2.authRequired(
     {
       authMethods: getAuthMethods()
     },
@@ -579,9 +725,78 @@ var SessionStore = class {
 };
 
 // src/acp/slash-commands.ts
-import { existsSync, readdirSync, readFileSync as readFileSync2 } from "fs";
+import { existsSync as existsSync2, readdirSync, readFileSync as readFileSync3 } from "fs";
+import { join as join5, resolve as resolve2 } from "path";
+
+// src/acp/pi-settings.ts
+import { existsSync, readFileSync as readFileSync2 } from "fs";
 import { homedir as homedir2 } from "os";
 import { join as join4, resolve } from "path";
+function isObject(x) {
+  return Boolean(x) && typeof x === "object" && !Array.isArray(x);
+}
+function deepMerge(a, b) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    const av = out[k];
+    if (isObject(av) && isObject(v)) out[k] = deepMerge(av, v);
+    else out[k] = v;
+  }
+  return out;
+}
+function readJsonFile(path) {
+  try {
+    if (!existsSync(path)) return {};
+    const raw = readFileSync2(path, "utf-8");
+    const data = JSON.parse(raw);
+    return isObject(data) ? data : {};
+  } catch {
+    return {};
+  }
+}
+function getMergedSettings(cwd) {
+  const globalSettingsPath = join4(getAgentDir(), "settings.json");
+  const projectSettingsPath = resolve(cwd, ".pi", "settings.json");
+  const global = readJsonFile(globalSettingsPath);
+  const project = readJsonFile(projectSettingsPath);
+  return deepMerge(global, project);
+}
+function expandHome(path) {
+  if (path === "~") return homedir2();
+  if (path.startsWith("~/") || process.platform === "win32" && path.startsWith("~\\")) {
+    return join4(homedir2(), path.slice(2));
+  }
+  return path;
+}
+function getAgentDir() {
+  const dir = process.env.PI_CODING_AGENT_DIR;
+  return dir ? resolve(expandHome(dir)) : join4(homedir2(), ".pi", "agent");
+}
+function getEnableSkillCommands(cwd) {
+  const merged = getMergedSettings(cwd);
+  const direct = merged.enableSkillCommands;
+  if (typeof direct === "boolean") return direct;
+  const nested = isObject(merged.skills) ? merged.skills.enableSkillCommands : void 0;
+  if (typeof nested === "boolean") return nested;
+  return true;
+}
+function getQuietStartup(cwd) {
+  const merged = getMergedSettings(cwd);
+  const direct = merged.quietStartup;
+  if (typeof direct === "boolean") return direct;
+  const legacy = merged.quietStart;
+  if (typeof legacy === "boolean") return legacy;
+  return false;
+}
+function getStartupInfoMode(cwd) {
+  if (getQuietStartup(cwd)) return "off";
+  const raw = (process.env.PI_ACP_STARTUP_INFO ?? "").trim().toLowerCase();
+  if (raw === "notice") return "notice";
+  if (raw === "1" || raw === "true" || raw === "on" || raw === "yes" || raw === "full") return "full";
+  return "off";
+}
+
+// src/acp/slash-commands.ts
 function parseFrontmatter(content) {
   const frontmatter = {};
   if (!content.startsWith("---")) return { frontmatter, content };
@@ -597,11 +812,11 @@ function parseFrontmatter(content) {
 }
 function loadCommandsFromDir(dir, source, subdir = "") {
   const commands = [];
-  if (!existsSync(dir)) return commands;
+  if (!existsSync2(dir)) return commands;
   try {
     const entries = readdirSync(dir, { withFileTypes: true });
     for (const entry of entries) {
-      const fullPath = join4(dir, entry.name);
+      const fullPath = join5(dir, entry.name);
       if (entry.isDirectory()) {
         const newSubdir = subdir ? `${subdir}:${entry.name}` : entry.name;
         commands.push(...loadCommandsFromDir(fullPath, source, newSubdir));
@@ -609,7 +824,7 @@ function loadCommandsFromDir(dir, source, subdir = "") {
       }
       if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
       try {
-        const rawContent = readFileSync2(fullPath, "utf-8");
+        const rawContent = readFileSync3(fullPath, "utf-8");
         const { frontmatter, content } = parseFrontmatter(rawContent);
         const name = entry.name.slice(0, -3);
         const sourceStr = source === "user" ? subdir ? `(user:${subdir})` : "(user)" : subdir ? `(project:${subdir})` : "(project)";
@@ -637,8 +852,8 @@ function loadCommandsFromDir(dir, source, subdir = "") {
 }
 function loadSlashCommands(cwd) {
   const commands = [];
-  const userDir = join4(homedir2(), ".pi", "agent", "prompts");
-  const projectDir = resolve(cwd, ".pi", "prompts");
+  const userDir = join5(getAgentDir(), "prompts");
+  const projectDir = resolve2(cwd, ".pi", "prompts");
   commands.push(...loadCommandsFromDir(userDir, "user"));
   commands.push(...loadCommandsFromDir(projectDir, "project"));
   return commands;
@@ -956,7 +1171,7 @@ async function generateSessionTitle(request) {
   } catch {
     return null;
   }
-  return await new Promise((resolve4) => {
+  return await new Promise((resolve5) => {
     let settled = false;
     let stdout = "";
     const onAbort = () => finish(null);
@@ -966,7 +1181,7 @@ async function generateSessionTitle(request) {
       clearTimeout(timer);
       request.signal?.removeEventListener("abort", onAbort);
       if (!child.killed) child.kill();
-      resolve4(title);
+      resolve5(title);
     };
     const timer = setTimeout(() => finish(null), TITLE_TIMEOUT_MS);
     timer.unref?.();
@@ -1067,6 +1282,11 @@ var CONFIRM_PERMISSION_OPTIONS = [
   { optionId: "yes", name: "Yes", kind: "allow_once" },
   { optionId: "no", name: "No", kind: "reject_once" }
 ];
+var DECLINE_OPTION_NAME = /^\s*(?:no|deny|denied|reject|decline|cancel|abort|refuse|disallow|block|not now)\b/i;
+var NEGATED_APPROVAL_OPTION_NAME = /^\s*(?:do not|don['\u2019]?t|never)\s+(?:allow|approve|accept|run|proceed|continue)\b/i;
+function toPermissionOptionKind(name) {
+  return DECLINE_OPTION_NAME.test(name) || NEGATED_APPROVAL_OPTION_NAME.test(name) ? "reject_once" : "allow_once";
+}
 var EXTENSION_UI_RAW_INPUT_KEYS = ["title", "message", "options", "placeholder", "prefill"];
 var CHOICE_OPTION_PREFIX = "choice-";
 var TITLE_SOURCE_MAX_CHARS = 4e3;
@@ -1075,7 +1295,16 @@ function toUsageUpdate(stats) {
   const size = stats?.contextUsage?.contextWindow;
   if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0) return null;
   if (typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0) return null;
-  return { sessionUpdate: "usage_update", used, size };
+  const cost = stats?.cost;
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) {
+    return { sessionUpdate: "usage_update", used, size };
+  }
+  return { sessionUpdate: "usage_update", used, size, cost: { amount: cost, currency: "USD" } };
+}
+function answerHoldMsFromEnv() {
+  const raw = process.env.PI_ACP_THINK_HOLD_MS?.trim();
+  const ms = raw ? Number(raw) : NaN;
+  return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, 2 ** 31 - 1) : 200;
 }
 function findUniqueLineNumber(text, needle) {
   if (!needle) return void 0;
@@ -1139,9 +1368,13 @@ function getEditOldTexts(args) {
   }
   return oldTexts;
 }
-function toToolCallLocations(args, cwd, line) {
+function toToolCallLocations(toolName, args, cwd, line) {
   const path = getToolPath(args);
   if (!path) return void 0;
+  if (toolName === "read") {
+    const offset = args.offset;
+    line = typeof offset === "number" && Number.isSafeInteger(offset) && offset > 0 ? offset : void 0;
+  }
   const resolvedPath = isAbsolute(path) ? path : resolvePath(cwd, path);
   return [{ path: resolvedPath, ...typeof line === "number" ? { line } : {} }];
 }
@@ -1188,7 +1421,7 @@ var SessionManager = class {
       });
     } catch (e) {
       if (e instanceof PiRpcSpawnError) {
-        throw RequestError2.internalError({ code: e.code }, e.message);
+        throw RequestError3.internalError({ code: e.code }, e.message);
       }
       throw e;
     }
@@ -1221,7 +1454,7 @@ var SessionManager = class {
   }
   get(sessionId) {
     const s = this.sessions.get(sessionId);
-    if (!s) throw RequestError2.invalidParams(`Unknown sessionId: ${sessionId}`);
+    if (!s) throw RequestError3.invalidParams(`Unknown sessionId: ${sessionId}`);
     return s;
   }
   /**
@@ -1248,7 +1481,7 @@ var SessionManager = class {
     return session;
   }
 };
-var PiAcpSession = class {
+var PiAcpSession = class _PiAcpSession {
   sessionId;
   cwd;
   mcpServers;
@@ -1268,6 +1501,11 @@ var PiAcpSession = class {
   titleGenerator;
   piCommand;
   disposed = false;
+  terminalError = null;
+  /** The session was closed or its pi process exited; it takes no more prompts. */
+  get isClosed() {
+    return this.disposed || this.terminalError !== null;
+  }
   // Inputs for the title request: the session's opening message and the assistant
   // text of the turn that just settled.
   firstPromptText = null;
@@ -1279,8 +1517,14 @@ var PiAcpSession = class {
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
   cancelRequested = false;
+  // Steers whose RPC has not answered yet. pi queues steering messages asynchronously, so a
+  // cancel has to let them land before `clear_queue`, or the queue misses them.
+  steersInFlight = /* @__PURE__ */ new Set();
   // Current in-flight turn (if any). Additional prompts are queued.
   pendingTurn = null;
+  // A run pi started on its own (e.g. from a hook) that no prompt owns. It still takes steers and
+  // blocks the next queued prompt, but has no ACP response to settle.
+  untrackedRun = false;
   turnQueue = [];
   // Track tool call statuses and ensure they are monotonic (pending -> in_progress -> completed).
   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
@@ -1303,10 +1547,32 @@ var PiAcpSession = class {
   fileMutationToolCallIds = /* @__PURE__ */ new Set();
   bashToolCallIds = /* @__PURE__ */ new Set();
   bashOutputSnapshots = /* @__PURE__ */ new Map();
+  // Calls pi has started but not yet produced output for, and those a dialog is gating. pi's UI
+  // requests carry no tool call id, so this is how a started call is tied to the open dialog.
+  toolCallsAwaitingOutput = /* @__PURE__ */ new Set();
+  toolCallsHeldByDialog = /* @__PURE__ */ new Set();
+  openExtensionDialogs = 0;
   // Ensure `session/update` notifications are sent in order and can be awaited
   // before completing a `session/prompt` request.
   lastEmit = Promise.resolve();
+  emitQueueDepth = 0;
+  deliveryLatencyMs = null;
+  deltaBuffer = null;
+  deltaFlushTimer = null;
+  static deltaFlushMinMs = 100;
+  static deltaFlushMaxMs = 250;
+  static deltaFlushMaxChars = 16 * 1024;
+  // Late reasoning often trails the answer, and sending the answer text first splits the
+  // thought block in the client. Hold answer text briefly so a trailing thought keeps its place.
+  answerHoldMs = answerHoldMsFromEnv();
+  messageHasThinking = false;
+  answerShown = false;
+  heldAnswer = "";
+  heldAnswerIndex;
+  heldAnswerSince = 0;
+  answerHoldTimer = null;
   lastUsage = null;
+  usageRequest = null;
   constructor(opts) {
     this.sessionId = opts.sessionId;
     this.cwd = opts.cwd;
@@ -1320,6 +1586,21 @@ var PiAcpSession = class {
     this.titleGenerator = opts.generateTitle ?? true ? opts.titleGenerator ?? generateSessionTitle : null;
     this.protocolVersion = opts.protocolVersion ?? 1;
     this.proc.onEvent((ev) => this.handlePiEvent(ev));
+    this.proc.onExit((error) => {
+      this.terminalError = error;
+      this.failUnfinishedToolCalls();
+      const turn = this.pendingTurn;
+      this.pendingTurn = null;
+      this.inAgentLoop = false;
+      if (!turn) return;
+      if (this.cancelRequested) {
+        turn.resolve("cancelled");
+        return;
+      }
+      const failure = toPromptError(error);
+      turn.reject(failure);
+      for (const queued of this.turnQueue.splice(0)) queued.reject(failure);
+    });
   }
   /** Stop background work (title generation) before the pi process goes away. */
   dispose() {
@@ -1345,9 +1626,9 @@ var PiAcpSession = class {
   }
   async prompt(message, images = [], title) {
     const expandedMessage = expandSlashCommand(message, this.fileCommands);
-    const turnPromise = new Promise((resolve4, reject) => {
-      const queued = { message: expandedMessage, images, title, resolve: resolve4, reject };
-      if (this.pendingTurn) {
+    const turnPromise = new Promise((resolve5, reject) => {
+      const queued = { message: expandedMessage, images, title, resolve: resolve5, reject };
+      if (this.pendingTurn || this.untrackedRun) {
         this.turnQueue.push(queued);
         this.emit({
           sessionUpdate: "agent_message_chunk",
@@ -1374,7 +1655,7 @@ var PiAcpSession = class {
    */
   async runExtensionCommand(message) {
     if (this.pendingTurn) {
-      throw RequestError2.invalidParams("Cannot start an extension command while an agent turn is running");
+      throw RequestError3.invalidParams("Cannot start an extension command while an agent turn is running");
     }
     this.cancelRequested = false;
     this.emit({
@@ -1407,9 +1688,25 @@ var PiAcpSession = class {
     });
     const deadline = Date.now() + 500;
     while (this.pendingTurn && Date.now() < deadline) {
-      await new Promise((resolve4) => setTimeout(resolve4, 10));
+      await new Promise((resolve5) => setTimeout(resolve5, 10));
     }
     await this.flushEmits();
+  }
+  // pi delivers steering messages sent while it is idle, or while a run is being cancelled, with the
+  // next prompt, so only a run pi hasn't finished takes them.
+  get isRunning() {
+    if (this.cancelRequested) return false;
+    return this.untrackedRun || this.pendingTurn !== null && !this.pendingTurn.piSettled;
+  }
+  /** Inject a message into the running turn. Callers must check `isRunning` first. */
+  async steer(message, images = []) {
+    const steer = this.proc.steer(message, images);
+    this.steersInFlight.add(steer);
+    try {
+      await steer;
+    } finally {
+      this.steersInFlight.delete(steer);
+    }
   }
   async cancel() {
     this.cancelRequested = true;
@@ -1422,10 +1719,14 @@ var PiAcpSession = class {
       });
       this.emit({
         sessionUpdate: "session_info_update",
-        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) } }
+        _meta: { piAcp: { queueDepth: 0, running: Boolean(this.pendingTurn) || this.untrackedRun } }
       });
     }
-    await this.proc.abort();
+    const steers = [...this.steersInFlight];
+    const clear = () => this.proc.clearQueue().catch(() => {
+    });
+    const cleared = steers.length ? Promise.allSettled(steers).then(clear) : this.pendingTurn || this.untrackedRun ? clear() : void 0;
+    await Promise.all([cleared, this.proc.abort()]);
   }
   wasCancelRequested() {
     return this.cancelRequested;
@@ -1563,18 +1864,89 @@ var PiAcpSession = class {
   get lastMessageId() {
     return this.lastAssistantMessageId;
   }
-  emit(update) {
+  emitImmediate(update) {
     if (this.disposed) return;
-    this.lastEmit = this.lastEmit.then(
-      () => this.conn.sessionUpdate({
+    this.emitQueueDepth += 1;
+    this.lastEmit = this.lastEmit.then(async () => {
+      if (this.disposed) return;
+      const startedAt = Date.now();
+      await this.conn.sessionUpdate({
         sessionId: this.sessionId,
         update
-      })
-    ).catch(() => {
+      });
+      const elapsed = Date.now() - startedAt;
+      this.deliveryLatencyMs = this.deliveryLatencyMs === null ? elapsed : this.deliveryLatencyMs * 0.75 + elapsed * 0.25;
+    }).catch(() => {
+    }).finally(() => {
+      this.emitQueueDepth = Math.max(0, this.emitQueueDepth - 1);
     });
   }
+  deltaFlushDelayMs() {
+    const pressure = Math.max(this.emitQueueDepth, Math.ceil((this.deliveryLatencyMs ?? 0) / 20));
+    return Math.min(_PiAcpSession.deltaFlushMaxMs, _PiAcpSession.deltaFlushMinMs * Math.max(1, pressure));
+  }
+  flushDeltaBuffer() {
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer);
+      this.deltaFlushTimer = null;
+    }
+    const buffered = this.deltaBuffer;
+    this.deltaBuffer = null;
+    if (!buffered) return;
+    this.emitImmediate({
+      sessionUpdate: buffered.sessionUpdate,
+      ...buffered.messageId ? { messageId: buffered.messageId } : {},
+      content: { type: "text", text: buffered.text }
+    });
+  }
+  emitDelta(sessionUpdate, text, messageId) {
+    if (!text) return;
+    if (this.deltaBuffer && (this.deltaBuffer.sessionUpdate !== sessionUpdate || this.deltaBuffer.messageId !== messageId)) {
+      this.flushDeltaBuffer();
+    }
+    const block = { sessionUpdate, text: "", ...messageId ? { messageId } : {} };
+    if (!this.deltaBuffer && !this.deltaFlushTimer && this.emitQueueDepth === 0) {
+      this.emitImmediate({
+        sessionUpdate,
+        ...messageId ? { messageId } : {},
+        content: { type: "text", text }
+      });
+      this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs());
+      return;
+    }
+    if (!this.deltaBuffer) this.deltaBuffer = block;
+    this.deltaBuffer.text += text;
+    if (this.deltaBuffer.text.length >= _PiAcpSession.deltaFlushMaxChars) {
+      this.flushDeltaBuffer();
+      return;
+    }
+    if (!this.deltaFlushTimer) {
+      this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs());
+    }
+  }
+  emit(update) {
+    this.flushDeltaBuffer();
+    this.emitImmediate(update);
+  }
   async flushEmits() {
+    this.flushDeltaBuffer();
     await this.lastEmit;
+  }
+  /** Sends held answer text. Once any answer text is shown, the rest of the message streams directly. */
+  releaseAnswer() {
+    if (this.answerHoldTimer) clearTimeout(this.answerHoldTimer);
+    this.answerHoldTimer = null;
+    this.heldAnswerIndex = void 0;
+    const text = this.heldAnswer;
+    this.heldAnswer = "";
+    if (!text) return;
+    this.answerShown = true;
+    this.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+  }
+  holdAnswer() {
+    if (this.answerHoldTimer) clearTimeout(this.answerHoldTimer);
+    const left = this.heldAnswerSince + 5 * this.answerHoldMs - Date.now();
+    this.answerHoldTimer = setTimeout(() => this.releaseAnswer(), Math.max(0, Math.min(this.answerHoldMs, left)));
   }
   /**
    * Best-effort: publish the real pi context-window occupancy as ACP `usage_update`.
@@ -1586,9 +1958,9 @@ var PiAcpSession = class {
       if (typeof this.proc.getSessionStats === "function") {
         const update = toUsageUpdate(await this.proc.getSessionStats(SESSION_STATS_TIMEOUT_MS));
         if (update?.sessionUpdate === "usage_update") {
-          const unchanged = this.lastUsage?.used === update.used && this.lastUsage?.size === update.size;
-          if (!unchanged) {
-            this.lastUsage = { used: update.used, size: update.size };
+          const key = JSON.stringify(update);
+          if (key !== this.lastUsage) {
+            this.lastUsage = key;
             this.emit(update);
           }
         }
@@ -1597,18 +1969,44 @@ var PiAcpSession = class {
     }
     await this.flushEmits();
   }
-  async settleTurn() {
+  /**
+   * Fetch fresh stats and publish them if they changed. Runs as each message of a turn ends, so
+   * clients see usage grow with each prompt, response and tool result; pi persists a message
+   * before its `message_end` reaches us, so the stats include it. One request runs at a time.
+   */
+  refreshContextUsage() {
+    this.usageRequest ??= this.publishContextUsage().finally(() => {
+      this.usageRequest = null;
+    });
+    return this.usageRequest;
+  }
+  async settleTurn(expected, handled = false) {
+    if (expected && this.pendingTurn !== expected) return;
+    if (handled && expected?.modelStarted) return;
     await this.publishContextUsage();
-    const reason = this.cancelRequested ? "cancelled" : "end_turn";
-    const hadTurn = this.pendingTurn !== null;
+    if (expected && this.pendingTurn !== expected) return;
+    if (handled && expected?.modelStarted) return;
+    const turn = this.pendingTurn;
+    const reason = this.cancelRequested ? "cancelled" : turn?.completionReason ?? "end_turn";
+    const hadTurn = turn !== null;
     if (hadTurn) {
       this.emitState("idle", reason);
       await this.flushEmits();
     }
-    this.pendingTurn?.resolve(reason);
     this.pendingTurn = null;
     this.inAgentLoop = false;
+    if (turn) {
+      if (turn.error !== void 0 && !this.cancelRequested) {
+        turn.reject(turn.error);
+        for (const queued of this.turnQueue.splice(0)) queued.reject(turn.error);
+      } else {
+        turn.resolve(reason);
+      }
+    }
     if (hadTurn) this.maybeGenerateTitle(reason);
+    this.startNextQueuedTurn();
+  }
+  startNextQueuedTurn() {
     const next = this.turnQueue.shift();
     if (next) {
       this.emit({
@@ -1651,8 +2049,21 @@ var PiAcpSession = class {
       }
     });
   }
+  /**
+   * A call whose stream was aborted or failed is never executed, so pi sends no
+   * tool_execution_end for it. Close such calls once the run is over, or the client
+   * keeps showing them as running.
+   */
+  failUnfinishedToolCalls() {
+    for (const toolCallId of [...this.currentToolCalls.keys()]) {
+      this.emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" });
+      this.cleanupToolCall(toolCallId);
+    }
+  }
   cleanupToolCall(toolCallId) {
     this.currentToolCalls.delete(toolCallId);
+    this.toolCallsAwaitingOutput.delete(toolCallId);
+    this.toolCallsHeldByDialog.delete(toolCallId);
     this.fileSnapshots.delete(toolCallId);
     this.fileMutationToolCallIds.delete(toolCallId);
     this.bashToolCallIds.delete(toolCallId);
@@ -1664,35 +2075,76 @@ var PiAcpSession = class {
     this.inAgentLoop = false;
     if (this.firstPromptText === null) this.firstPromptText = t.message.slice(0, TITLE_SOURCE_MAX_CHARS);
     this.turnAssistantText = "";
-    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject };
+    const turn = {
+      title: t.title,
+      resolve: t.resolve,
+      reject: t.reject,
+      completionReason: "end_turn",
+      modelStarted: false,
+      piSettled: false
+    };
+    this.pendingTurn = turn;
     void this.maybeAutoTitle(t.title);
     this.emit({
       sessionUpdate: "session_info_update",
       _meta: { piAcp: { queueDepth: this.turnQueue.length, running: true } }
     });
-    this.proc.prompt(t.message, t.images).catch((err) => {
-      void this.flushEmits().finally(() => {
-        const authErr = maybeAuthRequiredError(err);
-        const reason = this.cancelRequested ? "cancelled" : "error";
-        if (authErr) {
-          this.pendingTurn?.reject(authErr);
-        } else {
-          this.pendingTurn?.resolve(reason);
-        }
-        this.pendingTurn = null;
-        this.inAgentLoop = false;
-        this.emit({
-          sessionUpdate: "session_info_update",
-          _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
+    this.proc.prompt(t.message, t.images).then(
+      (disposition) => {
+        if (disposition === "handled") this.settleTurnGuarded(turn, true);
+      },
+      (err) => {
+        if (this.disposed || this.pendingTurn !== turn) return;
+        void this.flushEmits().finally(() => {
+          if (this.disposed || this.pendingTurn !== turn) return;
+          this.failUnfinishedToolCalls();
+          if (this.cancelRequested) {
+            this.pendingTurn = null;
+            this.inAgentLoop = false;
+            turn.resolve("cancelled");
+            this.emit({
+              sessionUpdate: "session_info_update",
+              _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
+            });
+            return;
+          }
+          this.fail(toPromptError(err));
         });
-        if (!authErr) this.maybeGenerateTitle(reason);
-      });
-      void err;
+      }
+    );
+  }
+  /**
+   * Reject the running turn with the client-visible error. Settling can start the next
+   * queued turn; if that throws, fail the session loudly instead of stalling the queue.
+   */
+  fail(error) {
+    if (this.disposed) return;
+    const turn = this.pendingTurn;
+    this.failUnfinishedToolCalls();
+    this.pendingTurn = null;
+    this.inAgentLoop = false;
+    this.terminalError = error instanceof Error ? error : new Error(String(error));
+    this.emit({
+      sessionUpdate: "session_info_update",
+      _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
     });
+    if (!turn) return;
+    turn.reject(this.terminalError);
+    this.maybeGenerateTitle("error");
+    for (const queued of this.turnQueue.splice(0)) queued.reject(this.terminalError);
+  }
+  settleTurnGuarded(turn, handled = false) {
+    void this.settleTurn(turn, handled).catch((err) => this.fail(err));
   }
   handlePiEvent(ev) {
     const type = String(ev.type ?? "");
+    if (type !== "message_update") this.releaseAnswer();
     switch (type) {
+      case "message_start": {
+        this.messageHasThinking = false;
+        this.answerShown = false;
+        break;
+      }
       case "session_info_changed": {
         const name = ev.name;
         if (typeof name === "string" && !this.assignedTitles.has(name)) {
@@ -1706,26 +2158,34 @@ var PiAcpSession = class {
         const ame = ev.assistantMessageEvent;
         if (ame?.type === "text_delta" && typeof ame.delta === "string") {
           this.turnAssistantText = (this.turnAssistantText + ame.delta).slice(-TITLE_SOURCE_MAX_CHARS);
-          this.emit({
-            sessionUpdate: "agent_message_chunk",
-            messageId: this.ensureMessageId(),
-            content: { type: "text", text: ame.delta }
-          });
+          if (this.answerShown || !this.messageHasThinking || this.answerHoldMs === 0) {
+            this.answerShown = true;
+            this.emitDelta("agent_message_chunk", ame.delta, this.ensureMessageId());
+          } else {
+            if (!this.heldAnswer) {
+              this.heldAnswerIndex = typeof ame.contentIndex === "number" ? ame.contentIndex : void 0;
+              this.heldAnswerSince = Date.now();
+            }
+            this.heldAnswer += ame.delta;
+            if (!this.answerHoldTimer) this.holdAnswer();
+          }
           break;
         }
         if (ame?.type === "thinking_delta" && typeof ame.delta === "string") {
-          this.emit({
-            sessionUpdate: "agent_thought_chunk",
-            messageId: this.ensureMessageId(),
-            content: { type: "text", text: ame.delta }
-          });
+          this.messageHasThinking = true;
+          const newBlock = typeof ame.contentIndex === "number" && this.heldAnswerIndex !== void 0 && ame.contentIndex > this.heldAnswerIndex;
+          if (newBlock) this.releaseAnswer();
+          this.emitDelta("agent_thought_chunk", ame.delta, this.ensureMessageId());
+          if (this.answerHoldTimer) this.holdAnswer();
           break;
         }
         if (ame?.type === "toolcall_start" || ame?.type === "toolcall_delta" || ame?.type === "toolcall_end") {
+          this.releaseAnswer();
           const toolCall = (
             // pi sometimes includes the tool call directly on the event
             ame?.toolCall ?? // ...and always includes it in the partial assistant message at contentIndex
-            ame?.partial?.content?.[ame?.contentIndex ?? 0]
+            ame?.partial?.content?.[ame?.contentIndex ?? 0] ?? // pi >= 0.84 drops `partial`; its toolcall_start names the call at the top level.
+            (ame.type === "toolcall_start" ? { id: ame.id, name: ame.toolName } : void 0)
           );
           const toolCallId = String(toolCall?.id ?? "");
           const toolName = String(toolCall?.name ?? "tool");
@@ -1739,7 +2199,7 @@ var PiAcpSession = class {
                 return { partialArgs: s };
               }
             })();
-            const locations = toToolCallLocations(rawInput, this.cwd);
+            const locations = ame.type === "toolcall_end" ? toToolCallLocations(toolName, rawInput, this.cwd) : void 0;
             const existingStatus = this.currentToolCalls.get(toolCallId);
             const status = existingStatus ?? "pending";
             if (isBashTool(toolName)) {
@@ -1781,6 +2241,14 @@ var PiAcpSession = class {
       case "message_end": {
         this.currentMessageId = null;
         const message = ev.message;
+        if (message && typeof message === "object" && message.role === "assistant" && this.pendingTurn) {
+          const reason = stringProp(message, "stopReason");
+          this.pendingTurn.completionReason = reason === "length" ? "max_tokens" : "end_turn";
+          if (reason === "error") this.pendingTurn.error = toPromptError(stringProp(message, "errorMessage"));
+          else if (reason === "aborted") this.cancelRequested = true;
+          else if (reason) this.pendingTurn.error = void 0;
+        }
+        void this.refreshContextUsage();
         if (message?.role !== "custom" || message?.display === false) break;
         const text = typeof message.content === "string" ? message.content : "";
         const details = message.details;
@@ -1802,6 +2270,7 @@ var PiAcpSession = class {
         const toolCallId = String(ev.toolCallId ?? crypto.randomUUID());
         const toolName = String(ev.toolName ?? "tool");
         const args = ev.args;
+        this.toolCallsAwaitingOutput.add(toolCallId);
         let line;
         if (toolName === "todo") {
           const planUpdate = planFromTodoArgs(args);
@@ -1811,7 +2280,7 @@ var PiAcpSession = class {
           break;
         }
         if (isBashTool(toolName)) {
-          const locations2 = toToolCallLocations(args, this.cwd);
+          const locations2 = toToolCallLocations(toolName, args, this.cwd);
           const existingStatus = this.currentToolCalls.get(toolCallId);
           this.currentToolCalls.set(toolCallId, "in_progress");
           this.emitBashToolCall({
@@ -1833,7 +2302,7 @@ var PiAcpSession = class {
           if (p) {
             try {
               const abs = isAbsolute(p) ? p : resolvePath(this.cwd, p);
-              snapshotOldText = readFileSync3(abs, "utf8");
+              snapshotOldText = readFileSync4(abs, "utf8");
               this.fileSnapshots.set(toolCallId, { path: p, oldText: snapshotOldText });
               if (toolName === "edit") {
                 for (const needle of getEditOldTexts(args)) {
@@ -1847,7 +2316,7 @@ var PiAcpSession = class {
             }
           }
         }
-        const locations = toToolCallLocations(args, this.cwd, line);
+        const locations = toToolCallLocations(toolName, args, this.cwd, line);
         if (!this.currentToolCalls.has(toolCallId)) {
           this.currentToolCalls.set(toolCallId, "in_progress");
           this.emit({
@@ -1874,6 +2343,9 @@ var PiAcpSession = class {
       case "tool_execution_update": {
         const toolCallId = String(ev.toolCallId ?? "");
         if (!toolCallId) break;
+        this.toolCallsAwaitingOutput.delete(toolCallId);
+        this.toolCallsHeldByDialog.delete(toolCallId);
+        if (this.currentToolCalls.has(toolCallId)) this.currentToolCalls.set(toolCallId, "in_progress");
         const partial = ev.partialResult;
         if (this.bashToolCallIds.has(toolCallId)) {
           this.emitBashOutputUpdate({ toolCallId, status: "in_progress", result: partial });
@@ -1915,7 +2387,7 @@ var PiAcpSession = class {
         if (!isError && snapshot) {
           try {
             const abs = isAbsolute(snapshot.path) ? snapshot.path : resolvePath(this.cwd, snapshot.path);
-            const newText = readFileSync3(abs, "utf8");
+            const newText = readFileSync4(abs, "utf8");
             if (snapshot.oldText === null || newText !== snapshot.oldText) {
               hasStructuredDiff = true;
               content = [
@@ -1943,6 +2415,21 @@ var PiAcpSession = class {
         this.cleanupToolCall(toolCallId);
         break;
       }
+      case "extension_error": {
+        const source = stringProp(ev, "extensionPath") ?? "unknown";
+        const error = stringProp(ev, "error") ?? "unknown error";
+        const text = ev.event === "command" ? `/${source.replace(/^command:/, "")} failed: ${error}` : ev.event === "skill_expansion" ? `Skill "${source}" could not be loaded: ${error}` : `Extension "${source}" error: ${error}`;
+        this.emit({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `
+
+${text}
+
+` },
+          _meta: { piAcp: { notify: { level: "error" } } }
+        });
+        break;
+      }
       case "extension_ui_request": {
         void this.handleExtensionUiRequest(ev).catch(() => {
           const id = stringProp(ev, "id");
@@ -1962,13 +2449,29 @@ var PiAcpSession = class {
         break;
       }
       case "auto_retry_end": {
+        if (ev.success === false) {
+          if (this.pendingTurn) {
+            const reason = stringProp(ev, "finalError")?.trim();
+            const error = toPromptError(reason || this.pendingTurn.error);
+            const attempt = ev.attempt;
+            this.pendingTurn.error = typeof attempt === "number" && Number.isSafeInteger(attempt) && attempt > 0 ? new RequestError3(
+              error.code,
+              `${error.message} (after ${attempt} ${attempt === 1 ? "retry" : "retries"})`,
+              error.data
+            ) : error;
+          }
+          break;
+        }
+        if (ev.success !== true) break;
         this.emit({
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Retry finished, resuming." }
         });
         break;
       }
-      case "auto_compaction_start": {
+      case "auto_compaction_start":
+      case "compaction_start": {
+        if (ev.reason === "manual") break;
         this.emit({
           sessionUpdate: "agent_message_chunk",
           content: {
@@ -1978,7 +2481,18 @@ var PiAcpSession = class {
         });
         break;
       }
-      case "auto_compaction_end": {
+      case "auto_compaction_end":
+      case "compaction_end": {
+        if (ev.reason === "manual") break;
+        if (ev.aborted === true) {
+          if (this.pendingTurn) this.pendingTurn.error = toPromptError("Compaction was cancelled.");
+          break;
+        }
+        if (typeof ev.errorMessage === "string" || ev.result === null) {
+          if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage);
+          break;
+        }
+        if (!ev.result) break;
         this.emit({
           sessionUpdate: "agent_message_chunk",
           content: {
@@ -1990,6 +2504,11 @@ var PiAcpSession = class {
       }
       case "agent_start": {
         this.inAgentLoop = true;
+        if (this.pendingTurn && !this.pendingTurn.piSettled) this.pendingTurn.modelStarted = true;
+        else {
+          this.untrackedRun = true;
+          if (!this.pendingTurn) this.cancelRequested = false;
+        }
         break;
       }
       case "turn_end": {
@@ -2000,12 +2519,49 @@ var PiAcpSession = class {
         break;
       }
       case "agent_settled": {
-        void this.settleTurn();
+        this.failUnfinishedToolCalls();
+        if (this.untrackedRun) {
+          this.untrackedRun = false;
+          if (!this.pendingTurn) this.startNextQueuedTurn();
+        } else if (this.pendingTurn) {
+          this.pendingTurn.piSettled = true;
+          this.settleTurnGuarded(this.pendingTurn);
+        }
         break;
       }
       default:
         break;
     }
+  }
+  /**
+   * pi emits `tool_execution_start` before its `tool_call` hooks run, and its UI requests carry no
+   * tool call id. While a dialog is open, show started calls that have produced no output yet as
+   * `pending`, since one of them is likely waiting on that dialog. They resume as `in_progress`
+   * only on approval; after a decline pi ends the gated call, so it stays `pending` until then.
+   */
+  async withToolCallsHeldForDialog(run) {
+    this.openExtensionDialogs++;
+    for (const toolCallId of this.toolCallsAwaitingOutput) {
+      if (this.currentToolCalls.get(toolCallId) !== "in_progress") continue;
+      this.toolCallsHeldByDialog.add(toolCallId);
+      this.setToolCallStatus(toolCallId, "pending");
+    }
+    let approved = false;
+    try {
+      approved = await run();
+    } finally {
+      this.openExtensionDialogs--;
+      if (approved && this.openExtensionDialogs === 0) {
+        for (const toolCallId of this.toolCallsHeldByDialog) {
+          if (this.currentToolCalls.get(toolCallId) === "pending") this.setToolCallStatus(toolCallId, "in_progress");
+        }
+      }
+      if (this.openExtensionDialogs === 0) this.toolCallsHeldByDialog.clear();
+    }
+  }
+  setToolCallStatus(toolCallId, status) {
+    this.currentToolCalls.set(toolCallId, status);
+    this.emit({ sessionUpdate: "tool_call_update", toolCallId, status });
   }
   async handleExtensionUiRequest(ev) {
     const id = stringProp(ev, "id");
@@ -2014,11 +2570,11 @@ var PiAcpSession = class {
       return;
     }
     if (method === "select") {
-      await this.handleExtensionSelect(ev, id);
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionSelect(ev, id));
       return;
     }
     if (method === "confirm") {
-      await this.handleExtensionConfirm(ev, id);
+      await this.withToolCallsHeldForDialog(() => this.handleExtensionConfirm(ev, id));
       return;
     }
     if (method === "input" || method === "editor") {
@@ -2048,32 +2604,35 @@ var PiAcpSession = class {
     const options = Array.isArray(rawOptions) ? rawOptions.map((option) => String(option)) : [];
     if (!options.length) {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true });
-      return;
+      return false;
     }
     const permissionOptions = options.map((name, index2) => ({
       optionId: `${CHOICE_OPTION_PREFIX}${index2}`,
       name,
-      kind: "allow_once"
+      kind: toPermissionOptionKind(name)
     }));
     const selected = await this.requestExtensionPermission(id, ev, permissionOptions);
     if (selected === null) {
-      return;
+      return false;
     }
     const selectedOptionId = selected.outcome.outcome === "selected" ? selected.outcome.optionId : null;
     const index = selectedOptionId === null ? null : optionIndex(selectedOptionId);
     const value = index === null ? null : options.at(index) ?? null;
     await this.proc.sendExtensionUiResponse(value === null ? { id, cancelled: true } : { id, value });
+    return index !== null && permissionOptions[index]?.kind === "allow_once";
   }
   async handleExtensionConfirm(ev, id) {
     const selected = await this.requestExtensionPermission(id, ev, CONFIRM_PERMISSION_OPTIONS);
     if (selected === null) {
-      return;
+      return false;
     }
     if (selected.outcome.outcome === "cancelled") {
       await this.proc.sendExtensionUiResponse({ id, cancelled: true });
-      return;
+      return false;
     }
-    await this.proc.sendExtensionUiResponse({ id, confirmed: selected.outcome.optionId === "yes" });
+    const confirmed = selected.outcome.optionId === "yes";
+    await this.proc.sendExtensionUiResponse({ id, confirmed });
+    return confirmed;
   }
   async requestExtensionPermission(id, ev, options) {
     try {
@@ -2146,7 +2705,7 @@ function toToolKind(toolName) {
 // src/acp/plan-bridge.ts
 import { mkdtempSync as mkdtempSync3, rmSync as rmSync3, writeFileSync as writeFileSync4 } from "fs";
 import { tmpdir as tmpdir3 } from "os";
-import { join as join5 } from "path";
+import { join as join6 } from "path";
 function isPlanToolEnabled() {
   const raw = process.env.PI_ACP_PLAN_TOOL;
   if (raw === void 0) return true;
@@ -2154,8 +2713,8 @@ function isPlanToolEnabled() {
 }
 function createPlanBridge() {
   if (!isPlanToolEnabled()) return null;
-  const dir = mkdtempSync3(join5(tmpdir3(), "pi-acp-plan-"));
-  const extensionPath = join5(dir, "plan-tool.js");
+  const dir = mkdtempSync3(join6(tmpdir3(), "pi-acp-plan-"));
+  const extensionPath = join6(dir, "plan-tool.js");
   writeFileSync4(extensionPath, PLAN_TOOL_SOURCE, "utf-8");
   return { dir, extensionPath };
 }
@@ -2270,9 +2829,8 @@ function headersToRecord(headers) {
 }
 
 // src/acp/pi-sessions.ts
-import { readdirSync as readdirSync2, readFileSync as readFileSync4, statSync, openSync, readSync, closeSync, existsSync as existsSync2 } from "fs";
-import { homedir as homedir3 } from "os";
-import { join as join6, resolve as resolve2, isAbsolute as isAbsolute2 } from "path";
+import { readdirSync as readdirSync2, readFileSync as readFileSync5, statSync, openSync, readSync, closeSync, existsSync as existsSync3 } from "fs";
+import { join as join7, resolve as resolve3, isAbsolute as isAbsolute2 } from "path";
 
 // src/acp/translate/prompt.ts
 function promptToSessionTitle(blocks) {
@@ -2335,26 +2893,24 @@ ${r.text}`;
 // src/acp/pi-sessions.ts
 var DEFAULT_TAIL_BYTES = 256 * 1024;
 var DEFAULT_HEAD_BYTES = 64 * 1024;
-function getPiAgentDir() {
-  return process.env.PI_CODING_AGENT_DIR ? resolve2(process.env.PI_CODING_AGENT_DIR) : join6(homedir3(), ".pi", "agent");
-}
 function readSessionDirFromSettings(agentDir) {
-  const settingsPath = join6(agentDir, "settings.json");
+  const settingsPath = join7(agentDir, "settings.json");
   try {
-    if (!existsSync2(settingsPath)) return null;
-    const raw = readFileSync4(settingsPath, "utf8");
+    if (!existsSync3(settingsPath)) return null;
+    const raw = readFileSync5(settingsPath, "utf8");
     const data = JSON.parse(raw);
     if (!data || typeof data !== "object" || Array.isArray(data)) return null;
     const sessionDir = data.sessionDir;
     if (typeof sessionDir !== "string" || !sessionDir.trim()) return null;
-    return isAbsolute2(sessionDir) ? sessionDir : resolve2(agentDir, sessionDir);
+    const dir = expandHome(sessionDir);
+    return isAbsolute2(dir) ? dir : resolve3(agentDir, dir);
   } catch {
     return null;
   }
 }
 function getPiSessionsDir() {
-  const agentDir = getPiAgentDir();
-  return readSessionDirFromSettings(agentDir) ?? join6(agentDir, "sessions");
+  const agentDir = getAgentDir();
+  return readSessionDirFromSettings(agentDir) ?? join7(agentDir, "sessions");
 }
 function walkJsonlFiles(dir, out) {
   let entries;
@@ -2365,7 +2921,7 @@ function walkJsonlFiles(dir, out) {
   }
   for (const e of entries) {
     const name = typeof e.name === "string" ? e.name : String(e.name);
-    const p = join6(dir, name);
+    const p = join7(dir, name);
     if (e.isDirectory()) walkJsonlFiles(p, out);
     else if (e.isFile() && name.endsWith(".jsonl")) out.push(p);
   }
@@ -2508,7 +3064,7 @@ function pickUpdatedAtFromTail(tail) {
 }
 function pickFallbackTitleFromHead(path) {
   try {
-    const raw = readFileSync4(path, { encoding: "utf8" });
+    const raw = readFileSync5(path, { encoding: "utf8" });
     const lines = raw.split(/\r?\n/);
     for (const line0 of lines.slice(0, 2e3)) {
       const line = line0.trim();
@@ -2537,47 +3093,75 @@ function pickFallbackTitleFromHead(path) {
   }
   return null;
 }
+function readTitle(path, tail) {
+  const name = pickTitleFromTail(tail) ?? scanSessionInfoNameFromFile(path);
+  return name || pickFallbackTitleFromHead(path);
+}
 function readPiSessionTitle(path, tail) {
   try {
-    const name = pickTitleFromTail(tail ?? readTail(path)) ?? scanSessionInfoNameFromFile(path);
-    return name || pickFallbackTitleFromHead(path);
+    return readTitle(path, tail ?? readTail(path));
   } catch {
     return null;
   }
+}
+function readSessionListItem(file, st, previous) {
+  let header;
+  try {
+    const first = readFirstLine(file);
+    header = first ? parseSessionHeader(first) : null;
+  } catch {
+    return void 0;
+  }
+  if (!header) return { item: null, complete: true };
+  const item = {
+    sessionId: header.sessionId,
+    cwd: header.cwd,
+    title: null,
+    updatedAt: st.mtime.toISOString(),
+    sessionFile: file
+  };
+  try {
+    const tail = readTail(file);
+    item.updatedAt = pickUpdatedAtFromTail(tail) ?? item.updatedAt;
+    item.title = readTitle(file, tail);
+    return { item, complete: true };
+  } catch {
+    return { item: { ...item, title: previous?.title ?? null }, complete: false };
+  }
+}
+var listCache = /* @__PURE__ */ new Map();
+function isUnchanged(cached, st) {
+  return cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs && cached.size === st.size;
 }
 function listPiSessions() {
   const sessionsDir = getPiSessionsDir();
   const files = [];
   walkJsonlFiles(sessionsDir, files);
+  const nextCache = /* @__PURE__ */ new Map();
   const items = [];
   for (const file of files) {
-    const first = readFirstLine(file);
-    if (!first) continue;
-    const header = parseSessionHeader(first);
-    if (!header) continue;
-    let updatedAt = null;
-    let title = null;
+    let st;
     try {
-      const tail = readTail(file);
-      title = readPiSessionTitle(file, tail);
-      updatedAt = pickUpdatedAtFromTail(tail);
+      st = statSync(file);
     } catch {
+      continue;
     }
-    if (!updatedAt) {
-      try {
-        updatedAt = statSync(file).mtime.toISOString();
-      } catch {
-        updatedAt = null;
-      }
+    const hit = listCache.get(file);
+    if (hit && isUnchanged(hit, st)) {
+      nextCache.set(file, hit);
+      if (hit.item) items.push(hit.item);
+      continue;
     }
-    items.push({
-      sessionId: header.sessionId,
-      cwd: header.cwd,
-      title,
-      updatedAt,
-      sessionFile: file
-    });
+    const read = readSessionListItem(file, st, hit?.item);
+    if (!read) continue;
+    if (read.complete) {
+      nextCache.set(file, { ino: st.ino, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size, item: read.item });
+    } else if (hit) {
+      nextCache.set(file, hit);
+    }
+    if (read.item) items.push(read.item);
   }
+  listCache = nextCache;
   items.sort((a, b) => {
     const aa = a.updatedAt ?? "";
     const bb = b.updatedAt ?? "";
@@ -2601,67 +3185,12 @@ function normalizePiAssistantText(content) {
   return content.map((c) => c?.type === "text" && typeof c.text === "string" ? c.text : "").filter(Boolean).join("");
 }
 
-// src/acp/pi-settings.ts
-import { existsSync as existsSync3, readFileSync as readFileSync5 } from "fs";
-import { homedir as homedir4 } from "os";
-import { join as join7, resolve as resolve3 } from "path";
-function isObject(x) {
-  return Boolean(x) && typeof x === "object" && !Array.isArray(x);
-}
-function deepMerge(a, b) {
-  const out = { ...a };
-  for (const [k, v] of Object.entries(b)) {
-    const av = out[k];
-    if (isObject(av) && isObject(v)) out[k] = deepMerge(av, v);
-    else out[k] = v;
-  }
-  return out;
-}
-function readJsonFile(path) {
-  try {
-    if (!existsSync3(path)) return {};
-    const raw = readFileSync5(path, "utf-8");
-    const data = JSON.parse(raw);
-    return isObject(data) ? data : {};
-  } catch {
-    return {};
-  }
-}
-function getMergedSettings(cwd) {
-  const globalSettingsPath = join7(getAgentDir(), "settings.json");
-  const projectSettingsPath = resolve3(cwd, ".pi", "settings.json");
-  const global = readJsonFile(globalSettingsPath);
-  const project = readJsonFile(projectSettingsPath);
-  return deepMerge(global, project);
-}
-function getAgentDir() {
-  return process.env.PI_CODING_AGENT_DIR ? resolve3(process.env.PI_CODING_AGENT_DIR) : join7(homedir4(), ".pi", "agent");
-}
-function getEnableSkillCommands(cwd) {
-  const merged = getMergedSettings(cwd);
-  const direct = merged.enableSkillCommands;
-  if (typeof direct === "boolean") return direct;
-  const nested = isObject(merged.skills) ? merged.skills.enableSkillCommands : void 0;
-  if (typeof nested === "boolean") return nested;
-  return true;
-}
-function getQuietStartup(cwd) {
-  const merged = getMergedSettings(cwd);
-  const direct = merged.quietStartup;
-  if (typeof direct === "boolean") return direct;
-  const legacy = merged.quietStart;
-  if (typeof legacy === "boolean") return legacy;
-  return false;
-}
-function getStartupInfoMode(cwd) {
-  if (getQuietStartup(cwd)) return "off";
-  const raw = (process.env.PI_ACP_STARTUP_INFO ?? "").trim().toLowerCase();
-  if (raw === "notice") return "notice";
-  if (raw === "1" || raw === "true" || raw === "on" || raw === "yes" || raw === "full") return "full";
-  return "off";
-}
-
 // src/acp/pi-commands.ts
+function piCommandPath(command) {
+  const raw = typeof command.path === "string" ? command.path : command.sourceInfo?.path;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  return /^(builtin:|<)/.test(raw) ? null : raw;
+}
 var SKILL_COMMAND_PREFIX = "skill:";
 function isSkillCommandName(name) {
   return name.startsWith(SKILL_COMMAND_PREFIX);
@@ -2699,7 +3228,10 @@ function toAvailableCommandsFromPiGetCommands(data, opts) {
     const desc = typeof c?.description === "string" ? c.description.trim() : "";
     out.push({
       name: toSkillCommandName(name),
-      description: desc || describeFallback(c)
+      description: desc || describeFallback(c),
+      // pi doesn't report which commands take arguments. Without an input, Zed sends the command
+      // as soon as it is picked, leaving no chance to type any.
+      input: { hint: "optional arguments" }
     });
   }
   return { commands: out, raw: commandsRaw };
@@ -2708,11 +3240,13 @@ function toAvailableCommandsFromPiGetCommands(data, opts) {
 // src/acp/agent.ts
 import { isAbsolute as isAbsolute4 } from "path";
 import { existsSync as existsSync4, readFileSync as readFileSync6, realpathSync, readdirSync as readdirSync3, statSync as statSync2, unlinkSync } from "fs";
-import { join as join8, dirname as dirname2, basename } from "path";
+import { join as join8, dirname as dirname2, basename, resolve as resolve4 } from "path";
+import { homedir as homedir3 } from "os";
 import { spawnSync } from "child_process";
+import crossSpawn3 from "cross-spawn";
 
 // src/acp/workspace-roots.ts
-import { RequestError as RequestError3 } from "@agentclientprotocol/sdk/unstable";
+import { RequestError as RequestError4 } from "@agentclientprotocol/sdk/unstable";
 import { isAbsolute as isAbsolute3, resolve as resolvePath2 } from "path";
 function normalizeAdditionalDirectories(input, cwd) {
   if (!input || input.length === 0) return [];
@@ -2720,12 +3254,12 @@ function normalizeAdditionalDirectories(input, cwd) {
   const out = [];
   for (const entry of input) {
     if (typeof entry !== "string") {
-      throw RequestError3.invalidParams(`additionalDirectories entries must be absolute paths: ${String(entry)}`);
+      throw RequestError4.invalidParams(`additionalDirectories entries must be absolute paths: ${String(entry)}`);
     }
     const dir = entry.trim();
     if (!dir) continue;
     if (!isAbsolute3(dir)) {
-      throw RequestError3.invalidParams(`additionalDirectories entries must be absolute paths: ${entry}`);
+      throw RequestError4.invalidParams(`additionalDirectories entries must be absolute paths: ${entry}`);
     }
     if (resolvePath2(dir) === resolvedCwd) continue;
     if (!out.includes(dir)) out.push(dir);
@@ -2808,6 +3342,11 @@ var packageInfo = {
 
 // src/acp/agent.ts
 var MODEL_CONFIG_ID = "model";
+function commandText(message) {
+  const trimmed = message.trimStart();
+  return trimmed.startsWith("/") ? trimmed : message;
+}
+var PI_COMMANDS_TIMEOUT_MS = 5e3;
 var BUILTIN_COMMAND_NAMES = /* @__PURE__ */ new Set([
   "compact",
   "autocompact",
@@ -2960,18 +3499,27 @@ var PiAcpAgent = class {
       sessionFile: piSession.sessionFile
     };
   }
+  /** pi writes a session's file with its first reply; until then a new pi process can't resume it. */
+  canRestart(sessionId) {
+    const stored = this.findStoredSession(sessionId);
+    return stored !== null && existsSync4(stored.sessionFile);
+  }
   async restoreSession(sessionId, opts) {
     if (this.closedSessions.has(sessionId)) {
-      throw RequestError4.sessionNotFound(sessionId);
+      throw RequestError5.sessionNotFound(sessionId);
     }
     const existing = this.sessions.maybeGet(sessionId);
-    if (existing) return existing;
+    if (existing && !(existing.isClosed && this.canRestart(sessionId))) return existing;
+    if (existing) {
+      this.sessions.close(sessionId);
+      opts ??= { cwd: existing.cwd, mcpServers: existing.mcpServers };
+    }
     const inFlight = this.restoringSessions.get(sessionId);
     if (inFlight) return inFlight;
     const restorePromise = (async () => {
       const stored = this.findStoredSession(sessionId);
       if (!stored) {
-        throw RequestError4.sessionNotFound(sessionId);
+        throw RequestError5.sessionNotFound(sessionId);
       }
       const cwd = opts?.cwd ?? stored.cwd;
       let proc;
@@ -2989,7 +3537,7 @@ var PiAcpAgent = class {
         disposeMcpBridge(mcpBridge);
         disposePlanBridge(planBridge);
         if (e?.name === "PiRpcSpawnError") {
-          throw RequestError4.internalError({ code: e?.code }, String(e?.message ?? e));
+          throw RequestError5.internalError({ code: e?.code }, String(e?.message ?? e));
         }
         throw e;
       }
@@ -3032,6 +3580,9 @@ var PiAcpAgent = class {
         supportsTerminalAuthMeta: params?.clientCapabilities?._meta?.["terminal-auth"] === true,
         clientSupportsTerminalAuth: params?.clientCapabilities?.auth?.terminal === true
       }),
+      // Advertises the `_session/steering` extension: clients may inject a message into the
+      // running turn instead of queueing a whole prompt behind it.
+      _meta: { steering: { supported: true } },
       agentCapabilities: {
         loadSession: true,
         mcpCapabilities: { http: true, sse: false },
@@ -3058,7 +3609,7 @@ var PiAcpAgent = class {
   }
   async newSession(params) {
     if (!isAbsolute4(params.cwd)) {
-      throw RequestError4.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
+      throw RequestError5.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
     }
     const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd);
     this.lastSessionCwd = params.cwd;
@@ -3089,7 +3640,9 @@ var PiAcpAgent = class {
     let availableModels = null;
     let stateErr = null;
     let availableModelsErr = null;
+    const piCommandsPromise = typeof session.proc.getCommands === "function" ? session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS).catch(() => null) : Promise.resolve(null);
     await Promise.all([
+      piCommandsPromise,
       session.proc.getState().then((s) => {
         state = s;
       }).catch((err) => {
@@ -3110,19 +3663,19 @@ var PiAcpAgent = class {
     }
     if (availableModelsErr) {
       this.cleanupFailedNewSession(session.sessionId, state);
-      throw RequestError4.internalError({}, String(availableModelsErr?.message ?? availableModelsErr));
+      throw RequestError5.internalError({}, String(availableModelsErr?.message ?? availableModelsErr));
     }
     const rawModelsCount = Array.isArray(availableModels?.models) ? availableModels.models.length : 0;
     if (rawModelsCount === 0) {
       this.cleanupFailedNewSession(session.sessionId, state);
-      throw RequestError4.authRequired(
+      throw RequestError5.authRequired(
         { authMethods: getAuthMethods() },
         "Configure an API key or log in with an OAuth provider."
       );
     }
     if (stateErr && maybeAuthRequiredError(stateErr)) {
       this.cleanupFailedNewSession(session.sessionId, state);
-      throw RequestError4.authRequired(
+      throw RequestError5.authRequired(
         { authMethods: getAuthMethods() },
         "Configure an API key or log in with an OAuth provider."
       );
@@ -3133,14 +3686,19 @@ var PiAcpAgent = class {
       configuration = await getSessionConfiguration(session.proc, { state, availableModels });
     } catch (err) {
       this.cleanupFailedNewSession(session.sessionId, state);
-      throw maybeAuthRequiredError(err) ?? RequestError4.internalError({}, String(err?.message ?? err));
+      throw maybeAuthRequiredError(err) ?? RequestError5.internalError({}, String(err?.message ?? err));
     }
     const { configOptions, modes } = configuration;
     const startupInfoMode = getStartupInfoMode(params.cwd);
-    const updateNotice = startupInfoMode === "off" ? null : buildUpdateNotice();
+    const checkForUpdates = isUpdateCheckEnabled();
+    const piVersion = startupInfoMode === "off" || !checkForUpdates ? null : getInstalledPiVersion();
+    const updateNotice = checkForUpdates && piVersion ? buildUpdateNotice(piVersion) : null;
+    const piCommands = await piCommandsPromise;
     const preludeText = this.protocolVersion === 2 || startupInfoMode === "off" ? "" : startupInfoMode === "notice" ? updateNotice ? updateNotice + "\n" : "" : buildStartupInfo({
       cwd: params.cwd,
       fileCommands,
+      piCommands,
+      piVersion,
       updateNotice,
       additionalDirectories
     });
@@ -3163,7 +3721,7 @@ var PiAcpAgent = class {
       }
     };
     if (preludeText) setTimeout(() => session.sendStartupInfoIfPending(), 0);
-    this.publishAvailableCommands(session, params.cwd, enableSkillCommands);
+    this.publishAvailableCommands(session, params.cwd, enableSkillCommands, piCommands ?? void 0);
     return response;
   }
   async authenticate(_params) {
@@ -3178,16 +3736,66 @@ var PiAcpAgent = class {
     const cmd = space === -1 ? text.slice(1) : text.slice(1, space);
     return BUILTIN_COMMAND_NAMES.has(cmd);
   }
+  async extMethod(method, params) {
+    if (method === "_session/steering") {
+      return this.steering(params);
+    }
+    throw RequestError5.methodNotFound(method);
+  }
+  /**
+   * `_session/steering`: inject a message into the running turn. When nothing is running the
+   * host can either ask for a normal prompt (`promptRequired`) or let it start a new turn.
+   */
+  async steering(params) {
+    const sessionId = params.sessionId;
+    if (typeof sessionId !== "string" || !Array.isArray(params.prompt)) {
+      throw RequestError5.invalidParams("sessionId and prompt are required");
+    }
+    const prompt = params.prompt;
+    const session = await this.restoreSession(sessionId);
+    if (session.isRunning) {
+      const { message, images } = promptToPiMessage(prompt);
+      try {
+        await session.steer(commandText(message), images);
+        return { outcome: "injected" };
+      } catch {
+        return { outcome: "failed" };
+      }
+    }
+    const meta = params._meta;
+    if (meta?.steering?.idleBehavior === "promptRequired") {
+      return { outcome: "promptRequired", reason: "noRunningTurn" };
+    }
+    if (session.isClosed) return { outcome: "failed" };
+    void this.runPrompt({ sessionId, prompt }).catch(
+      (error) => this.conn.sessionUpdate({
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `Error: ${toPromptError(error).message}` }
+        }
+      }).catch(() => {
+      })
+    );
+    return { outcome: "startedNewTurn", detached: true };
+  }
   async prompt(params) {
+    try {
+      return await this.runPrompt(params);
+    } catch (error) {
+      throw toPromptError(error);
+    }
+  }
+  async runPrompt(params) {
     const session = await this.restoreSession(params.sessionId);
     const piMessage = promptToPiMessage(params.prompt);
     const images = piMessage.images;
-    let message = piMessage.message;
+    let message = commandText(piMessage.message);
     if (images.length === 0) {
       const skill = parseSkillCommand(message);
       if (skill) {
         try {
-          const piCommands = await session.proc.getCommands();
+          const piCommands = await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS);
           const { raw } = toAvailableCommandsFromPiGetCommands(piCommands, {
             enableSkillCommands: true,
             includeExtensionCommands: true
@@ -3579,7 +4187,7 @@ ${JSON.stringify(stats, null, 2)}`;
       const space = trimmed.indexOf(" ");
       const commandName = space === -1 ? trimmed.slice(1) : trimmed.slice(1, space);
       try {
-        const piCommands = await session.proc.getCommands();
+        const piCommands = await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS);
         const { raw } = toAvailableCommandsFromPiGetCommands(piCommands, {
           enableSkillCommands: true,
           includeExtensionCommands: true
@@ -3593,17 +4201,16 @@ ${JSON.stringify(stats, null, 2)}`;
       }
     }
     const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? void 0);
-    const stopReason = result === "error" ? session.wasCancelRequested() ? "cancelled" : "end_turn" : result;
-    return { stopReason };
+    return { stopReason: result };
   }
   async cancel(params) {
     const session = this.sessions.maybeGet(params.sessionId);
-    if (!session) return;
+    if (!session || session.isClosed) return;
     await session.cancel();
   }
   async listSessions(params) {
     if (typeof params.cwd === "string" && !isAbsolute4(params.cwd)) {
-      throw RequestError4.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
+      throw RequestError5.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
     }
     const all = listPiSessions();
     const effectiveCwd = params.cwd ?? this.lastSessionCwd;
@@ -3611,7 +4218,7 @@ ${JSON.stringify(stats, null, 2)}`;
     let start = 0;
     if (params.cursor !== void 0 && params.cursor !== null) {
       if (!/^[0-9]+$/u.test(params.cursor)) {
-        throw RequestError4.invalidParams(`Unknown cursor: ${params.cursor}`);
+        throw RequestError5.invalidParams(`Unknown cursor: ${params.cursor}`);
       }
       start = Number.parseInt(params.cursor, 10);
     }
@@ -3628,13 +4235,13 @@ ${JSON.stringify(stats, null, 2)}`;
   }
   async loadSession(params) {
     if (!isAbsolute4(params.cwd)) {
-      throw RequestError4.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
+      throw RequestError5.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
     }
     this.sessions.close(params.sessionId);
     this.lastSessionCwd = params.cwd;
     const stored = this.findStoredSession(params.sessionId);
     if (!stored) {
-      throw RequestError4.sessionNotFound(params.sessionId);
+      throw RequestError5.sessionNotFound(params.sessionId);
     }
     const enableSkillCommands = getEnableSkillCommands(params.cwd);
     const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd);
@@ -3661,6 +4268,7 @@ ${JSON.stringify(stats, null, 2)}`;
     });
     const data = await proc.getMessages();
     const messages = Array.isArray(data?.messages) ? data.messages : [];
+    const toolInputs = /* @__PURE__ */ new Map();
     for (const m of messages) {
       const role = String(m?.role ?? "");
       if (role === "user") {
@@ -3676,6 +4284,11 @@ ${JSON.stringify(stats, null, 2)}`;
         }
       }
       if (role === "assistant") {
+        for (const block of Array.isArray(m?.content) ? m.content : []) {
+          if (block?.type === "toolCall" && typeof block.id === "string") {
+            toolInputs.set(block.id, block.arguments);
+          }
+        }
         const text = normalizePiAssistantText(m?.content);
         if (text) {
           await this.conn.sessionUpdate({
@@ -3690,6 +4303,7 @@ ${JSON.stringify(stats, null, 2)}`;
       if (role === "toolResult") {
         const toolName = String(m?.toolName ?? "tool");
         const toolCallId = String(m?.toolCallId ?? crypto.randomUUID());
+        const toolInput = toolInputs.get(toolCallId);
         const isError = Boolean(m?.isError);
         const isBash = isBashTool(toolName);
         if (isBash) {
@@ -3699,9 +4313,10 @@ ${JSON.stringify(stats, null, 2)}`;
             update: {
               sessionUpdate: "tool_call",
               toolCallId,
-              title: bashCommand(m) ?? toolName,
+              title: bashCommand(toolInput) ?? bashCommand(m) ?? toolName,
               kind: "execute",
-              status: "completed",
+              status: isError ? "failed" : "completed",
+              rawInput: toolInput ?? null,
               content: bashTerminalContent(toolCallId),
               _meta: bashTerminalInfoMeta(toolCallId, params.cwd)
             }
@@ -3726,9 +4341,10 @@ ${JSON.stringify(stats, null, 2)}`;
             sessionUpdate: "tool_call",
             toolCallId,
             title: toolName,
-            kind: toolName === "read" ? "read" : toolName === "write" || toolName === "edit" ? "edit" : "other",
-            status: "completed",
-            rawInput: null,
+            kind: toToolKind(toolName),
+            status: isError ? "failed" : "completed",
+            locations: toToolCallLocations(toolName, toolInput, params.cwd),
+            rawInput: toolInput ?? null,
             rawOutput: m
           }
         });
@@ -3758,6 +4374,12 @@ ${JSON.stringify(stats, null, 2)}`;
     return response;
   }
   async deleteSession(params) {
+    await this.restoringSessions.get(params.sessionId)?.catch(() => {
+    });
+    const live = this.sessions.maybeGet(params.sessionId);
+    if (live) await live.cancelForClose().catch(() => {
+    });
+    this.sessions.close(params.sessionId);
     const stored = this.store.get(params.sessionId);
     const piSession = findPiSession(params.sessionId);
     if (!stored && !piSession) {
@@ -3775,13 +4397,13 @@ ${JSON.stringify(stats, null, 2)}`;
   }
   async resumeSession(params) {
     if (!isAbsolute4(params.cwd)) {
-      throw RequestError4.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
+      throw RequestError5.invalidParams(`cwd must be an absolute path: ${params.cwd}`);
     }
     this.sessions.close(params.sessionId);
     this.lastSessionCwd = params.cwd;
     const stored = this.findStoredSession(params.sessionId);
     if (!stored) {
-      throw RequestError4.sessionNotFound(params.sessionId);
+      throw RequestError5.sessionNotFound(params.sessionId);
     }
     const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd);
     this.closedSessions.delete(params.sessionId);
@@ -3805,11 +4427,11 @@ ${JSON.stringify(stats, null, 2)}`;
   }
   async forkSession(params) {
     if (params.cursorId) {
-      throw RequestError4.invalidParams("Forking at a cursor is not supported by pi-acp");
+      throw RequestError5.invalidParams("Forking at a cursor is not supported by pi-acp");
     }
     const stored = this.findStoredSession(params.sessionId);
     if (!stored) {
-      throw RequestError4.sessionNotFound(params.sessionId);
+      throw RequestError5.sessionNotFound(params.sessionId);
     }
     const cwd = params.cwd || stored.cwd;
     const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, cwd);
@@ -3831,7 +4453,7 @@ ${JSON.stringify(stats, null, 2)}`;
     const sessionId = typeof state?.sessionId === "string" ? state.sessionId : null;
     const sessionFile = typeof state?.sessionFile === "string" ? state.sessionFile : null;
     if (!sessionId || !sessionFile) {
-      throw RequestError4.internalError({}, "pi clone did not return a new session");
+      throw RequestError5.internalError({}, "pi clone did not return a new session");
     }
     this.store.upsert({ sessionId, cwd, sessionFile });
     const session = await this.restoreSession(sessionId, {
@@ -3861,7 +4483,7 @@ ${JSON.stringify(stats, null, 2)}`;
   async logout(_params) {
     return {};
   }
-  publishAvailableCommands(session, cwd, enableSkillCommands) {
+  publishAvailableCommands(session, cwd, enableSkillCommands, preFetched) {
     const isActive = () => this.sessions.maybeGet(session.sessionId) === session;
     setTimeout(() => {
       void (async () => {
@@ -3869,7 +4491,7 @@ ${JSON.stringify(stats, null, 2)}`;
         await session.publishContextUsage();
         if (!isActive()) return;
         try {
-          const pi = await session.proc.getCommands();
+          const pi = preFetched ?? await session.proc.getCommands(PI_COMMANDS_TIMEOUT_MS);
           if (!isActive()) return;
           const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
             enableSkillCommands,
@@ -3881,6 +4503,7 @@ ${JSON.stringify(stats, null, 2)}`;
               sessionUpdate: "available_commands_update",
               availableCommands: mergeCommands(commands, builtinAvailableCommands())
             }
+          }).catch(() => {
           });
           return;
         } catch {
@@ -3892,6 +4515,7 @@ ${JSON.stringify(stats, null, 2)}`;
             sessionUpdate: "available_commands_update",
             availableCommands: mergeCommands(toAvailableCommands(loadSlashCommands(cwd)), builtinAvailableCommands())
           }
+        }).catch(() => {
         });
       })();
     }, 0);
@@ -3911,11 +4535,11 @@ ${JSON.stringify(stats, null, 2)}`;
     const session = await this.restoreSession(params.sessionId);
     const mode = params.modeId;
     if (typeof mode !== "string" || mode.length === 0) {
-      throw RequestError4.invalidParams("Expected nonempty string modeId");
+      throw RequestError5.invalidParams("Expected nonempty string modeId");
     }
     const availableModes = await session.proc.getAvailableThinkingLevels();
     if (availableModes.length > 0 && !availableModes.includes(mode)) {
-      throw RequestError4.invalidParams(`Unknown modeId: ${mode}`);
+      throw RequestError5.invalidParams(`Unknown modeId: ${mode}`);
     }
     await session.proc.setThinkingLevel(mode);
     await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc);
@@ -3926,18 +4550,18 @@ ${JSON.stringify(stats, null, 2)}`;
     const configId = String(params.configId);
     let modelChanged = false;
     if (typeof params.value !== "string") {
-      throw RequestError4.invalidParams(`Expected string value for config option: ${configId}`);
+      throw RequestError5.invalidParams(`Expected string value for config option: ${configId}`);
     }
     if (configId === MODEL_CONFIG_ID) {
       await setSessionModel(session.proc, params.value);
       modelChanged = true;
     } else if (configId === THOUGHT_LEVEL_CONFIG_ID) {
       if (params.value.length === 0) {
-        throw RequestError4.invalidParams("Expected nonempty thinking level");
+        throw RequestError5.invalidParams("Expected nonempty thinking level");
       }
       await session.proc.setThinkingLevel(params.value);
     } else {
-      throw RequestError4.invalidParams(`Unknown config option: ${configId}`);
+      throw RequestError5.invalidParams(`Unknown config option: ${configId}`);
     }
     const configOptions = await emitConfigOptionsUpdate(this.conn, session.sessionId, session.proc);
     if (modelChanged) await session.publishContextUsage();
@@ -4025,13 +4649,7 @@ async function getModelState(proc, pre) {
     const provider = String(m?.provider ?? "").trim();
     const id = String(m?.id ?? "").trim();
     if (!provider || !id) return null;
-    const name = String(m?.name ?? "").trim() || id;
-    return {
-      modelId: `${provider}/${id}`,
-      provider,
-      name,
-      description: null
-    };
+    return advertisedModel(provider, id, m?.name);
   }).filter(Boolean);
   let currentModelId = null;
   const state = pre?.state ?? await (async () => {
@@ -4045,7 +4663,12 @@ async function getModelState(proc, pre) {
   if (model && typeof model === "object") {
     const provider = String(model.provider ?? "").trim();
     const id = String(model.id ?? "").trim();
-    if (provider && id) currentModelId = `${provider}/${id}`;
+    if (provider && id) {
+      currentModelId = `${provider}/${id}`;
+      if (!availableModels.some((m) => m.modelId === currentModelId)) {
+        availableModels.push(advertisedModel(provider, id, model.name));
+      }
+    }
   }
   if (!availableModels.length && !currentModelId) return null;
   if (!currentModelId) currentModelId = availableModels[0]?.modelId ?? "default";
@@ -4069,29 +4692,38 @@ async function emitConfigOptionsUpdate(conn, sessionId, proc) {
   });
   return configOptions;
 }
+function advertisedModel(provider, id, rawName) {
+  const name = String(rawName ?? "").trim() || id;
+  return {
+    modelId: `${provider}/${id}`,
+    provider,
+    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
+    description: null
+  };
+}
 async function setSessionModel(proc, requestedModelId) {
-  let provider = null;
-  let modelId = null;
-  if (requestedModelId.includes("/")) {
-    const [candidateProvider, ...rest] = requestedModelId.split("/");
-    provider = candidateProvider;
-    modelId = rest.join("/");
-  } else {
-    modelId = requestedModelId;
-  }
-  if (!provider) {
+  const requested = requestedModelId.trim();
+  const key = (v) => String(v ?? "").trim();
+  const match = (models) => models.find((m) => m && `${key(m.provider)}/${key(m.id)}` === requested) ?? // A provider/model value must not resolve to another provider's model with the same id.
+  (requested.includes("/") ? void 0 : models.find((m) => m && key(m.id) === requested)) ?? void 0;
+  let catalogError;
+  let found;
+  try {
     const data = await proc.getAvailableModels();
-    const models = Array.isArray(data?.models) ? data.models : [];
-    const found = models.find((m) => String(m?.id) === modelId);
-    if (found) {
-      provider = String(found.provider);
-      modelId = String(found.id);
-    }
+    found = match(Array.isArray(data?.models) ? data.models : []);
+  } catch (err) {
+    catalogError = err;
   }
-  if (!provider || !modelId) {
-    throw RequestError4.invalidParams(`Unknown modelId: ${requestedModelId}`);
+  if (found) {
+    await proc.setModel(String(found.provider), String(found.id));
+    return;
   }
-  await proc.setModel(provider, modelId);
+  if (catalogError && !requested.includes("/")) throw catalogError;
+  const separator = requested.indexOf("/");
+  if (separator < 1 || separator === requested.length - 1) {
+    throw RequestError5.invalidParams(`Unknown modelId: ${requestedModelId}`);
+  }
+  await proc.setModel(requested.slice(0, separator), requested.slice(separator + 1));
 }
 function isSemver(v) {
   return /^\d+\.\d+\.\d+(?:[-+].+)?$/.test(v);
@@ -4107,14 +4739,26 @@ function compareSemver(a, b) {
   }
   return 0;
 }
-function buildUpdateNotice() {
+var PI_VERSION_TIMEOUT_MS = 2e3;
+function isUpdateCheckEnabled(env = process.env) {
+  if (env.PI_SKIP_VERSION_CHECK) return false;
+  return !["1", "true", "yes"].includes(env.PI_OFFLINE?.toLowerCase() ?? "");
+}
+function getInstalledPiVersion() {
+  const cmd = getPiCommand(process.env.PI_ACP_PI_COMMAND);
+  const run = shouldUseShellForPiCommand(cmd) ? crossSpawn3.sync : spawnSync;
   try {
-    const piVersion = spawnSync("pi", ["--version"], { encoding: "utf-8" });
-    const installed = (String(piVersion.stdout ?? "").trim() || String(piVersion.stderr ?? "").trim()).replace(
-      /^v/i,
-      ""
-    );
-    if (!installed || !isSemver(installed)) return null;
+    const res = run(cmd, ["--version"], { encoding: "utf-8", timeout: PI_VERSION_TIMEOUT_MS });
+    if (res.status !== 0) return null;
+    const version = (String(res.stdout ?? "").trim() || String(res.stderr ?? "").trim()).replace(/^v/i, "");
+    return version || null;
+  } catch {
+    return null;
+  }
+}
+function buildUpdateNotice(installed) {
+  try {
+    if (!isSemver(installed)) return null;
     const latestRes = spawnSync("npm", ["view", "@earendil-works/pi-coding-agent", "version"], {
       encoding: "utf-8",
       timeout: 800
@@ -4127,21 +4771,27 @@ function buildUpdateNotice() {
     return null;
   }
 }
+function projectAgentsSkillDirs(cwd) {
+  const ancestors = [];
+  for (let dir = resolve4(cwd); ; dir = dirname2(dir)) {
+    ancestors.push(dir);
+    if (dirname2(dir) === dir) break;
+  }
+  const gitRoot = ancestors.findIndex((dir) => existsSync4(join8(dir, ".git")));
+  const searched = gitRoot === -1 ? ancestors : ancestors.slice(0, gitRoot + 1);
+  return searched.map((dir) => join8(dir, ".agents", "skills"));
+}
 function buildStartupInfo(opts) {
   void opts.fileCommands;
+  const piCommandInfo = toAvailableCommandsFromPiGetCommands(opts.piCommands, {
+    enableSkillCommands: true,
+    includeExtensionCommands: true
+  }).raw;
   const md = [];
-  try {
-    const piVersion = spawnSync("pi", ["--version"], { encoding: "utf-8" });
-    const installed = (String(piVersion.stdout ?? "").trim() || String(piVersion.stderr ?? "").trim()).replace(
-      /^v/i,
-      ""
-    );
-    if (installed) {
-      md.push(`pi v${installed}`);
-      md.push("---");
-      md.push("");
-    }
-  } catch {
+  if (opts.piVersion) {
+    md.push(`pi v${opts.piVersion}`);
+    md.push("---");
+    md.push("");
   }
   const addSection = (title, items) => {
     const cleaned = items.map((s) => s.trim()).filter(Boolean);
@@ -4198,21 +4848,31 @@ function buildStartupInfo(opts) {
   };
   const globalSkillsDir = join8(getAgentDir(), "skills");
   pushSkillFromRoot(globalSkillsDir);
-  const legacyAgentsSkillsDir = join8(process.env.HOME ?? "", ".agents", "skills");
+  const legacyAgentsSkillsDir = join8(homedir3(), ".agents", "skills");
   pushSkillFromRoot(legacyAgentsSkillsDir);
   const projectSkillsDir = join8(opts.cwd, ".pi", "skills");
   pushSkillFromRoot(projectSkillsDir);
+  for (const dir of projectAgentsSkillDirs(opts.cwd)) {
+    if (dir !== legacyAgentsSkillsDir) pushSkillFromRoot(dir);
+  }
+  for (const command of piCommandInfo) {
+    if (command.source !== "skill") continue;
+    skillsItems.push(piCommandPath(command) ?? String(command.name ?? ""));
+  }
   addSection("Skills", skillsItems);
   const promptsItems = [];
-  const promptsDir = join8(process.env.HOME ?? "", ".pi", "agent", "prompts");
+  const promptsDir = join8(getAgentDir(), "prompts");
   try {
     const prompts = readdirSync3(promptsDir).filter((f) => f.endsWith(".md"));
     for (const f of prompts) promptsItems.push(`/${basename(f, ".md")}`);
   } catch {
   }
+  for (const command of piCommandInfo) {
+    if (command.source === "prompt" && typeof command.name === "string") promptsItems.push(`/${command.name}`);
+  }
   addSection("Prompts", promptsItems);
   const extItems = [];
-  const extDir = join8(process.env.HOME ?? "", ".pi", "agent", "extensions");
+  const extDir = join8(getAgentDir(), "extensions");
   try {
     const exts = readdirSync3(extDir).filter((f) => f.endsWith(".ts") || f.endsWith(".js"));
     for (const f of exts) extItems.push(join8(extDir, f));
@@ -4287,7 +4947,7 @@ function createV1AgentApp() {
 }
 
 // src/acp/v2/app.ts
-import { agent as createAgentApp2, RequestError as RequestError5 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
+import { agent as createAgentApp2, RequestError as RequestError6 } from "@agentclientprotocol/sdk/experimental/v2/unstable";
 
 // src/acp/v2/translate.ts
 function toV2SessionUpdate(update, fallbackMessageId) {
@@ -4464,7 +5124,7 @@ function createV2AgentApp() {
   app.onRequest("session/resume", async ({ params, client }) => {
     const replayFrom = params.replayFrom;
     if (replayFrom && replayFrom.type !== "start") {
-      throw RequestError5.invalidParams(`Unsupported replayFrom cursor: ${replayFrom.cursorId ?? replayFrom.type}`);
+      throw RequestError6.invalidParams(`Unsupported replayFrom cursor: ${replayFrom.cursorId ?? replayFrom.type}`);
     }
     const res = await agentImpl(client).resumeSession({
       sessionId: params.sessionId,
@@ -4561,11 +5221,11 @@ function assertSupportedMcpServers(servers) {
   for (const server of servers ?? []) {
     const transport = server.type ?? "stdio";
     if (!SUPPORTED_MCP_TRANSPORTS.has(transport)) {
-      throw RequestError5.invalidParams(`Unsupported MCP transport: ${transport}`);
+      throw RequestError6.invalidParams(`Unsupported MCP transport: ${transport}`);
     }
     const name = server.name ?? "";
     if (seen.has(name)) {
-      throw RequestError5.invalidParams(`Duplicate MCP server name: ${name}`);
+      throw RequestError6.invalidParams(`Duplicate MCP server name: ${name}`);
     }
     seen.add(name);
   }
@@ -4574,7 +5234,7 @@ var SUPPORTED_PROMPT_BLOCKS = /* @__PURE__ */ new Set(["text", "image", "resourc
 function assertSupportedPrompt(blocks) {
   for (const block of blocks) {
     if (!SUPPORTED_PROMPT_BLOCKS.has(block?.type)) {
-      throw RequestError5.invalidParams(`Unsupported prompt content type: ${block?.type}`);
+      throw RequestError6.invalidParams(`Unsupported prompt content type: ${block?.type}`);
     }
   }
 }
@@ -4646,15 +5306,15 @@ if (process.argv.includes("--terminal-login")) {
 }
 var writable = new WritableStream({
   write(chunk) {
-    return new Promise((resolve4) => {
-      if (process.stdout.destroyed || !process.stdout.writable) return resolve4();
+    return new Promise((resolve5) => {
+      if (process.stdout.destroyed || !process.stdout.writable) return resolve5();
       try {
         process.stdout.write(chunk, (err) => {
           void err;
-          resolve4();
+          resolve5();
         });
       } catch {
-        resolve4();
+        resolve5();
       }
     });
   }

@@ -26,6 +26,7 @@ test('PiAcpAgent: does not emit startup info on loadSession', async () => {
   ;(PiRpcProcess as any).spawn = async () => {
     return {
       onEvent: () => () => {},
+      onExit: () => () => {},
       getMessages: async () => ({ messages: [] }),
       getAvailableThinkingLevels: async () => ['medium'],
       getAvailableModels: async () => ({ models: [] }),

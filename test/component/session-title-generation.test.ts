@@ -132,7 +132,8 @@ test('PiAcpSession: a failed first prompt still gets a prompt-only title', async
     throw new Error('prompt failed')
   }
 
-  assert.equal(await harness.session.prompt('first message', [], 'first message'), 'error')
+  // A failed prompt is reported to the client instead of being disguised as a turn end.
+  await assert.rejects(harness.session.prompt('first message', [], 'first message'), /prompt failed/)
   await flush()
 
   assert.equal(harness.generatorCalls(), 1)
