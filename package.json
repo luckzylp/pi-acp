@@ -46,7 +46,7 @@
     "prepare": "node scripts/prepare.mjs"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.13.0",
+    "@agentclientprotocol/sdk": "2.15.0",
     "cross-spawn": "^7.0.6",
     "zod": "^3.25.0"
   },
