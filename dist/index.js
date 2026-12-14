@@ -3270,7 +3270,7 @@ function normalizeAdditionalDirectories(input, cwd) {
 // package.json
 var package_default = {
   name: "pi-acp",
-  version: "0.5.0",
+  version: "0.5.1",
   description: "ACP adapter for pi coding agent",
   license: "MIT",
   author: "Sergii Kozak <svkozak@gmail.com>",
@@ -5017,10 +5017,21 @@ function toV2SessionUpdate(update, fallbackMessageId) {
       return null;
   }
 }
+function toV2SelectOptions(options) {
+  if (!Array.isArray(options)) return options;
+  return options.map((entry) => {
+    if (!entry || typeof entry !== "object") return entry;
+    const record = entry;
+    if (!("group" in record) || !Array.isArray(record.options)) return entry;
+    const { group, ...rest } = record;
+    return { ...rest, groupId: group };
+  });
+}
 function toV2ConfigOptions(options) {
   return options.map((option) => {
     const { id, ...rest } = option;
-    return { ...rest, configId: id };
+    const translated = rest.type === "select" ? { ...rest, options: toV2SelectOptions(rest.options) } : rest;
+    return { ...translated, configId: id };
   });
 }
 function toV2ToolCallContent(content) {
