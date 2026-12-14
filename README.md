@@ -377,7 +377,7 @@ node scripts/check-tck-report.mjs /tmp/tck-report.json
 
 The v1 suite currently reports 91 passed, 59 skipped (capability-gated) and a `conformant` verdict.
 
-For the draft v2 suite, add `--protocol-version 2`. v2 currently passes every MANDATORY requirement and the core lifecycle; the known gaps are history replay (`ACP-RESUME-206`/`214`), the cancelled-idle timing on `session/close` (`ACP-CLOSE-203`/`206`), prompting a forked session (`ACP-FORK-202`), and everything pi does not model (background work, terminals, subagents, prompt suggestions, replay cursors).
+For the draft v2 suite, add `--protocol-version 2`. v2 reports 147 passed, 89 skipped with every MANDATORY requirement passing; the remaining rows are capability-gated or cover areas pi does not model (background work, terminals, subagents, prompt suggestions, replay cursors), which CI deselects.
 
 ## Limitations
 

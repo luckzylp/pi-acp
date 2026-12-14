@@ -147,7 +147,7 @@ test('toV2ConfigOptions: renames id to configId', () => {
   ])
 })
 
-test('toV2ConfigOptions: keeps provider-grouped select options intact', () => {
+test('toV2ConfigOptions: renames a select group id to groupId like v2', () => {
   const options = toV2ConfigOptions([
     {
       type: 'select',
@@ -164,7 +164,31 @@ test('toV2ConfigOptions: keeps provider-grouped select options intact', () => {
       configId: 'model',
       name: 'Model',
       currentValue: 'a/one',
-      options: [{ group: 'a', name: 'a', options: [{ value: 'a/one', name: 'One', description: null }] }]
+      options: [{ groupId: 'a', name: 'a', options: [{ value: 'a/one', name: 'One', description: null }] }]
     }
+  ])
+})
+
+test('toV2ConfigOptions: leaves flat select options and non-select options alone', () => {
+  const options = toV2ConfigOptions([
+    {
+      type: 'select',
+      id: 'thought_level',
+      name: 'Thinking',
+      currentValue: 'high',
+      options: [{ value: 'high', name: 'High' }]
+    },
+    { type: 'boolean', id: 'auto_compact', name: 'Auto compact', currentValue: true }
+  ] as any)
+
+  assert.deepEqual(options, [
+    {
+      type: 'select',
+      configId: 'thought_level',
+      name: 'Thinking',
+      currentValue: 'high',
+      options: [{ value: 'high', name: 'High' }]
+    },
+    { type: 'boolean', configId: 'auto_compact', name: 'Auto compact', currentValue: true }
   ])
 })

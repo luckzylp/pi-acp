@@ -86,10 +86,26 @@ export function toV2SessionUpdate(update: SessionUpdate, fallbackMessageId: stri
   }
 }
 
+/**
+ * v2 renamed a select group's id from `group` to `groupId`; the session core emits the v1 shape.
+ */
+function toV2SelectOptions(options: unknown): unknown {
+  if (!Array.isArray(options)) return options
+
+  return options.map(entry => {
+    if (!entry || typeof entry !== 'object') return entry
+    const record = entry as Record<string, unknown>
+    if (!('group' in record) || !Array.isArray(record.options)) return entry
+    const { group, ...rest } = record
+    return { ...rest, groupId: group }
+  })
+}
+
 export function toV2ConfigOptions(options: readonly SessionConfigOption[]): v2.SessionConfigOption[] {
   return options.map(option => {
     const { id, ...rest } = option as SessionConfigOption & Record<string, unknown>
-    return { ...rest, configId: id } as unknown as v2.SessionConfigOption
+    const translated = rest.type === 'select' ? { ...rest, options: toV2SelectOptions(rest.options) } : rest
+    return { ...translated, configId: id } as unknown as v2.SessionConfigOption
   })
 }
 
