@@ -30,6 +30,10 @@ Expect some minor breaking changes.
   - `session/fork` clones the active branch through pi's `clone` RPC and returns the new session id
   - `session/close` stops the pi subprocess; a closed session then answers `-32002` until it is loaded or resumed again
   - `session/list` and `session/delete` map to pi's session files
+- Session configuration
+  - The model selector is one ACP `model` config option grouped by provider: each group is labelled with the pi provider id and lists that provider's models by their own name (the model id when pi has no name for that model)
+  - Option values stay `provider/modelId`, so the same model id served by two providers stays distinct, and a selection is sent back as `session/set_config_option`
+  - When pi reports no active model, the first advertised model is shown as the selected value
 - Plan updates
   - A bundled `todo` tool lets the model publish a checklist; `pi-acp` translates its arguments into ACP `plan` updates instead of rendering a tool call
   - Disable the tool with `PI_ACP_PLAN_TOOL=0`

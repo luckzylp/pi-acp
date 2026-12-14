@@ -20,6 +20,8 @@ import {
   type ResumeSessionRequest,
   type ResumeSessionResponse,
   type SessionConfigOption,
+  type SessionConfigSelectOption,
+  type SessionConfigSelectOptions,
   type SessionInfo,
   type SetSessionConfigOptionRequest,
   type SetSessionConfigOptionResponse,
@@ -65,7 +67,11 @@ import { normalizeAdditionalDirectories } from './workspace-roots.js'
 import { packageInfo } from '../package-info.js'
 
 type AdvertisedModel = {
+  /** Config option value, unique across providers: `provider/modelId`. */
   modelId: string
+  /** pi provider id; also the id and label of the option's group. */
+  provider: string
+  /** pi's display name for the model, falling back to the model id. */
   name: string
   description?: string | null
 }
@@ -1634,15 +1640,32 @@ function buildConfigOptions(state: {
       name: 'Model',
       description: 'Select the model for this session',
       currentValue: state.models.currentModelId,
-      options: state.models.availableModels.map(model => ({
-        value: model.modelId,
-        name: model.name,
-        description: model.description ?? null
-      }))
+      options: groupModelsByProvider(state.models.availableModels)
     })
   }
 
   return configOptions
+}
+
+/**
+ * Group the model selector by provider, so clients render one section per
+ * provider instead of one flat list of `provider/model` labels. Group order
+ * follows pi's model order, and each group lists the model's own display name.
+ */
+function groupModelsByProvider(models: AdvertisedModel[]): SessionConfigSelectOptions {
+  const groups = new Map<string, SessionConfigSelectOption[]>()
+
+  for (const model of models) {
+    let options = groups.get(model.provider)
+    if (!options) {
+      options = []
+      groups.set(model.provider, options)
+    }
+    if (options.some(option => option.value === model.modelId)) continue
+    options.push({ value: model.modelId, name: model.name, description: model.description ?? null })
+  }
+
+  return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }))
 }
 
 async function getModelState(
@@ -1672,10 +1695,11 @@ async function getModelState(
       const id = String(m?.id ?? '').trim()
       if (!provider || !id) return null
 
-      const name = String(m?.name ?? id)
+      const name = String(m?.name ?? '').trim() || id
       return {
         modelId: `${provider}/${id}`,
-        name: `${provider}/${name}`,
+        provider,
+        name,
         description: null
       } satisfies AdvertisedModel
     })

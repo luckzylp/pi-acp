@@ -2782,7 +2782,7 @@ var package_default = {
     prepare: "node scripts/prepare.mjs"
   },
   dependencies: {
-    "@agentclientprotocol/sdk": "2.13.0",
+    "@agentclientprotocol/sdk": "2.15.0",
     "cross-spawn": "^7.0.6",
     zod: "^3.25.0"
   },
@@ -3993,14 +3993,23 @@ function buildConfigOptions(state) {
       name: "Model",
       description: "Select the model for this session",
       currentValue: state.models.currentModelId,
-      options: state.models.availableModels.map((model) => ({
-        value: model.modelId,
-        name: model.name,
-        description: model.description ?? null
-      }))
+      options: groupModelsByProvider(state.models.availableModels)
     });
   }
   return configOptions;
+}
+function groupModelsByProvider(models) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const model of models) {
+    let options = groups.get(model.provider);
+    if (!options) {
+      options = [];
+      groups.set(model.provider, options);
+    }
+    if (options.some((option) => option.value === model.modelId)) continue;
+    options.push({ value: model.modelId, name: model.name, description: model.description ?? null });
+  }
+  return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }));
 }
 async function getModelState(proc, pre) {
   let availableModels = [];
@@ -4016,10 +4025,11 @@ async function getModelState(proc, pre) {
     const provider = String(m?.provider ?? "").trim();
     const id = String(m?.id ?? "").trim();
     if (!provider || !id) return null;
-    const name = String(m?.name ?? id);
+    const name = String(m?.name ?? "").trim() || id;
     return {
       modelId: `${provider}/${id}`,
-      name: `${provider}/${name}`,
+      provider,
+      name,
       description: null
     };
   }).filter(Boolean);

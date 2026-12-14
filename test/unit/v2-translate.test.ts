@@ -146,3 +146,25 @@ test('toV2ConfigOptions: renames id to configId', () => {
     { type: 'select', configId: 'model', name: 'Model', currentValue: 'a', options: [{ value: 'a', name: 'A' }] }
   ])
 })
+
+test('toV2ConfigOptions: keeps provider-grouped select options intact', () => {
+  const options = toV2ConfigOptions([
+    {
+      type: 'select',
+      id: 'model',
+      name: 'Model',
+      currentValue: 'a/one',
+      options: [{ group: 'a', name: 'a', options: [{ value: 'a/one', name: 'One', description: null }] }]
+    }
+  ] as any)
+
+  assert.deepEqual(options, [
+    {
+      type: 'select',
+      configId: 'model',
+      name: 'Model',
+      currentValue: 'a/one',
+      options: [{ group: 'a', name: 'a', options: [{ value: 'a/one', name: 'One', description: null }] }]
+    }
+  ])
+})
