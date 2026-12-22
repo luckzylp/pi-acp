@@ -81,7 +81,7 @@ type AdvertisedModel = {
   modelId: string
   /** pi provider id; also the id and label of the option's group. */
   provider: string
-  /** pi's display name for the model, falling back to the model id. */
+  /** Model label shown under its provider group, falling back to the model id. */
   name: string
   description?: string | null
 }
@@ -1779,8 +1779,9 @@ function buildConfigOptions(state: {
 
 /**
  * Group the model selector by provider, so clients render one section per
- * provider instead of one flat list of `provider/model` labels. Group order
- * follows pi's model order, and each group lists the model's own display name.
+ * provider with the model's own display name underneath. Group order follows
+ * pi's model order. A single provider stays flat: a lone header adds no
+ * information and flat options work in every client.
  */
 function groupModelsByProvider(models: AdvertisedModel[]): SessionConfigSelectOptions {
   const groups = new Map<string, SessionConfigSelectOption[]>()
@@ -1795,6 +1796,7 @@ function groupModelsByProvider(models: AdvertisedModel[]): SessionConfigSelectOp
     options.push({ value: model.modelId, name: model.name, description: model.description ?? null })
   }
 
+  if (groups.size <= 1) return [...groups.values()].flat()
   return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }))
 }
 
@@ -1894,15 +1896,19 @@ interface PiModelRef {
 }
 
 /**
- * Clients may reject a model whose display name is blank or equal to its id (JetBrains IDEs
- * drop the whole selector in that case), so always derive a distinct one.
+ * Clients may reject a model whose display name is blank or equal to its option
+ * value (JetBrains IDEs drop the whole selector in that case), so always derive
+ * a distinct one.
  */
 function advertisedModel(provider: string, id: string, rawName: unknown): AdvertisedModel {
-  const name = String(rawName ?? '').trim() || id
+  const modelId = `${provider}/${id}`
+  const displayName = String(rawName ?? '').trim() || id
   return {
-    modelId: `${provider}/${id}`,
+    modelId,
     provider,
-    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
+    // Under its provider group a model shows its own name; only a name that would
+    // duplicate the option value falls back to the pi model id.
+    name: displayName === modelId ? id : displayName,
     description: null
   }
 }

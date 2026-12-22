@@ -71,10 +71,10 @@ test('model display names never equal their ids', async () => {
   )
 
   assert.deepEqual(options, [
-    { value: 'centralgui/deepseek-v4.1-flash', name: 'deepseek-v4.1-flash (centralgui)', description: null },
-    { value: 'centralgui/no-name', name: 'no-name (centralgui)', description: null },
-    { value: 'centralgui/blank-name', name: 'blank-name (centralgui)', description: null },
-    { value: 'anthropic/claude-sonnet-5-5', name: 'anthropic/Claude Sonnet 5.5', description: null }
+    { value: 'centralgui/deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', description: null },
+    { value: 'centralgui/no-name', name: 'no-name', description: null },
+    { value: 'centralgui/blank-name', name: 'blank-name', description: null },
+    { value: 'anthropic/claude-sonnet-5-5', name: 'Claude Sonnet 5.5', description: null }
   ])
   for (const o of options) {
     assert.notEqual(o.name.trim(), '')

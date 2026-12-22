@@ -70,14 +70,8 @@ test('PiAcpAgent: newSession returns configOptions for model and thinking select
         description: 'Select the model for this session',
         currentValue: 'test/beta',
         options: [
-          {
-            group: 'test',
-            name: 'test',
-            options: [
-              { value: 'test/alpha', name: 'test/Alpha', description: null },
-              { value: 'test/beta', name: 'test/Beta', description: null }
-            ]
-          }
+          { value: 'test/alpha', name: 'Alpha', description: null },
+          { value: 'test/beta', name: 'Beta', description: null }
         ]
       },
       {
