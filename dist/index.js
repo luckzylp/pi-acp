@@ -3270,7 +3270,7 @@ function normalizeAdditionalDirectories(input, cwd) {
 // package.json
 var package_default = {
   name: "pi-acp",
-  version: "0.5.1",
+  version: "0.6.0",
   description: "ACP adapter for pi coding agent",
   license: "MIT",
   author: "Sergii Kozak <svkozak@gmail.com>",
@@ -4633,6 +4633,7 @@ function groupModelsByProvider(models) {
     if (options.some((option) => option.value === model.modelId)) continue;
     options.push({ value: model.modelId, name: model.name, description: model.description ?? null });
   }
+  if (groups.size <= 1) return [...groups.values()].flat();
   return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }));
 }
 async function getModelState(proc, pre) {
@@ -4693,11 +4694,14 @@ async function emitConfigOptionsUpdate(conn, sessionId, proc) {
   return configOptions;
 }
 function advertisedModel(provider, id, rawName) {
-  const name = String(rawName ?? "").trim() || id;
+  const modelId = `${provider}/${id}`;
+  const displayName = String(rawName ?? "").trim() || id;
   return {
-    modelId: `${provider}/${id}`,
+    modelId,
     provider,
-    name: name === id ? `${id} (${provider})` : `${provider}/${name}`,
+    // Under its provider group a model shows its own name; only a name that would
+    // duplicate the option value falls back to the pi model id.
+    name: displayName === modelId ? id : displayName,
     description: null
   };
 }
