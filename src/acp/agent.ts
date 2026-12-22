@@ -1780,8 +1780,8 @@ function buildConfigOptions(state: {
 /**
  * Group the model selector by provider, so clients render one section per
  * provider with the model's own display name underneath. Group order follows
- * pi's model order. A single provider stays flat: a lone header adds no
- * information and flat options work in every client.
+ * pi's model order. Always grouped, even for a single provider, so the
+ * provider header stays visible in the selector.
  */
 function groupModelsByProvider(models: AdvertisedModel[]): SessionConfigSelectOptions {
   const groups = new Map<string, SessionConfigSelectOption[]>()
@@ -1796,7 +1796,6 @@ function groupModelsByProvider(models: AdvertisedModel[]): SessionConfigSelectOp
     options.push({ value: model.modelId, name: model.name, description: model.description ?? null })
   }
 
-  if (groups.size <= 1) return [...groups.values()].flat()
   return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }))
 }
 

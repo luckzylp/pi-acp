@@ -4633,7 +4633,6 @@ function groupModelsByProvider(models) {
     if (options.some((option) => option.value === model.modelId)) continue;
     options.push({ value: model.modelId, name: model.name, description: model.description ?? null });
   }
-  if (groups.size <= 1) return [...groups.values()].flat();
   return [...groups].map(([provider, options]) => ({ group: provider, name: provider, options }));
 }
 async function getModelState(proc, pre) {

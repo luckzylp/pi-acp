@@ -115,7 +115,7 @@ test('model selector: groups options by provider in pi model order', async () =>
   ])
 })
 
-test('model selector: stays flat for a single provider and shows plain model names', async () => {
+test('model selector: keeps the provider group for a single provider and shows plain model names', async () => {
   const option = await modelSelectorOptions(
     [
       { provider: 'local', id: 'qwen2.5-coder-32b' },
@@ -126,9 +126,15 @@ test('model selector: stays flat for a single provider and shows plain model nam
   )
 
   assert.deepEqual(option.options, [
-    { value: 'local/qwen2.5-coder-32b', name: 'qwen2.5-coder-32b' },
-    { value: 'local/llama-3.3-70b', name: 'llama-3.3-70b' },
-    { value: 'local/mistral-small', name: 'Mistral Small' }
+    {
+      group: 'local',
+      name: 'local',
+      options: [
+        { value: 'local/qwen2.5-coder-32b', name: 'qwen2.5-coder-32b' },
+        { value: 'local/llama-3.3-70b', name: 'llama-3.3-70b' },
+        { value: 'local/mistral-small', name: 'Mistral Small' }
+      ]
+    }
   ])
 })
 
@@ -142,8 +148,14 @@ test('model selector: falls back to the model id when a name would equal the opt
   )
 
   assert.deepEqual(option.options, [
-    { value: 'smitai/glm-5.3', name: 'glm-5.3' },
-    { value: 'smitai/deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }
+    {
+      group: 'smitai',
+      name: 'smitai',
+      options: [
+        { value: 'smitai/glm-5.3', name: 'glm-5.3' },
+        { value: 'smitai/deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' }
+      ]
+    }
   ])
 })
 
@@ -192,5 +204,5 @@ test('model selector: drops entries without a provider or model id', async () =>
     { provider: 'ok', id: 'kept' }
   )
 
-  assert.deepEqual(option.options, [{ value: 'ok/kept', name: 'Kept' }])
+  assert.deepEqual(option.options, [{ group: 'ok', name: 'ok', options: [{ value: 'ok/kept', name: 'Kept' }] }])
 })
