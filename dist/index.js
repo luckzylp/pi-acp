@@ -3270,7 +3270,7 @@ function normalizeAdditionalDirectories(input, cwd) {
 // package.json
 var package_default = {
   name: "pi-acp",
-  version: "0.6.0",
+  version: "0.6.1",
   description: "ACP adapter for pi coding agent",
   license: "MIT",
   author: "Sergii Kozak <svkozak@gmail.com>",
